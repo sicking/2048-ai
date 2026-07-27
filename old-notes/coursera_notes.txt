@@ -1,0 +1,93 @@
+Single level:
+
+sig(x) = 1/(1+e^(-x))
+dsig(x)/dx = sig(x)*(1-sig(x))
+
+L(a, y) = -(y*log(a) + (1-y)*log(1-a))
+dL(a, y)/da = -y/a + (1-y)/(1-a)
+
+z = W·X+b
+a = sig(z)
+
+da/dz = sig(z)*(1-sig(z)) = a*(1-a)
+
+dL/dz = dL/da*da/dz = (-y/a + (1-y)/(1-a)) * a*(1-a) = -y*(1-a) + (1-y)*a = -y + y*a + a -y*a = a-y
+
+dL/dW = X*dL/dz = X*(a-y)    (average over all examples for cost)
+dL/db = dz = a-y             (average over all examples for cost)
+
+W -= ⍺*dW
+b -= ⍺*db
+
+
+Two level:
+
+Z1 = W1·X+B1           W1=(n1, nx) X=(nx, 1) B1=(n1, 1) Z1=(n1, 1)
+A1 = g1(Z1)            A1=(n1, 1)
+z2 = W2·A1+b2          W2=(1, n1)
+a2 = g2(z2) = sig(z2)
+
+dz2 = a2 - y
+dW2 = dz2*A1.T
+db2 = dz2
+dZ1 = dL/dz2 * dz2/dA1 * dA1/dZ1 = dz2 * W2 * g1'(Z1) => W2.T * dz2 * g1'(Z1)
+dW1 => dZ1*X.T                                                      ^--element-wise
+dB1 => dZ1
+
+
+Two level multiple samples:
+
+Z1 = W1·X+B1           W1=(n1, nx) X=(nx, m) B1=(n1, 1) Z1=(n1, m)
+A1 = g1(Z1)            A1=(n1, m)
+Z2 = W2·A1+b2          W2=(1, n1) Z2=(1, m)
+A2 = g2(Z2) = sig(Z2)  A2=(1, m)
+
+dZ2 = A2 - Y                                  dZ2=(1, m)
+dW2 = 1/m*dZ2·A1.T                            dW2=(1, n1)
+db2 = 1/m*np.sum(dZ2, axis=1, keepdims=True)
+dZ1 = W2.T · dZ2 * g1'(Z1)                    dZ1=(n1, 1)·(1, m) * (n1, m)=(n1, m)
+dW1 => 1/m*dZ1·X.T                            dW1=(n1, m)·(m, nx)=(n1, nx)
+dB1 => 1/m*np.sum(dZ1, axis=1, keepdims=True) dB1=(n1, 1)
+
+N level multiple samples:
+
+Zl  = Wl·A(l-1)+Bl      Wl=(nl, n(l-1)) A(l-1)=(n(l-1), m) Bl=(nl, 1) Z1=(nl, m)
+Al  = gl(Zl)            Al=(nl, m)
+
+dZl = W(l+1).T·dZ(l+1) * gl'(Zl) = dAl*gl'(Zl) dZl=(nl, m)
+dWl = 1/m*dZl·A(l-1).T                         dWl=(nl, m)·(m, n(l-1))=(nl, n(l-1))
+dBl = 1/m*np.sum(dZl, axis=1, keepdims=True)   dBl=(nl, 1)
+dA(l-1) = Wl.T·dZl                             dA(l-1)=(n(l-1), nl)·(nl, m)=(n(l-1), m)
+
+dAL = dL/dAL = -Y/AL + (1-Y)/(1-AL)
+
+
+Gradient descent w momentum:
+VdW = β1*VdW + (1-β1)*dW
+W -= ⍺*VdW
+VdB = β1*VdB + (1-β1)*dB
+B -= ⍺*VdB
+β1 = 0.9 as default
+
+RMSprop:
+SdW = β2*SdW + (1-β2)*dW^2  <--- element-wise square
+W -= ⍺*dW/(sqrt(SdW)+ε)
+SdB = β2*SdB + (1-β2)*dB^2  <--- element-wise square
+B -= ⍺*dB/(sqrt(SdB)+ε)
+β2 = 0.999 as default
+ε = 10^-8 as default
+
+Adam (adaptive moment estimation)
+VdW = β1*VdW + (1-β1)*dW
+VdB = β1*VdB + (1-β1)*dB
+SdW = β2*SdW + (1-β2)*dW^2  <--- element-wise square
+SdB = β2*SdB + (1-β2)*dB^2  <--- element-wise square
+VdWcorr = VdW/(1-β1^t)
+VdBcorr = VdB/(1-β1^t)
+SdWcorr = SdW/(1-β2^t)
+SdBcorr = SdB/(1-β2^t)
+W -= ⍺*VdWcorr/sqrt(SdWcorr+ε) ≈ ⍺*sqrt(1-β2^t)/(1-β1^t) * VdW/sqrt(SdW+ε)
+B -= ⍺*VdBcorr/sqrt(SdBcorr+ε) ≈ ⍺*sqrt(1-β2^t)/(1-β1^t) * VdW/sqrt(SdW+ε)
+
+
+

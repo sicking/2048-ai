@@ -1,0 +1,3 @@
+Ideas:
+
+Learn expected-remaining-moves together with expected-certainty/expected-death-in-X-moves/expected-improvement-looking-further

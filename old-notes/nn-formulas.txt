@@ -1,0 +1,28 @@
+Zl  = Wl·A(l-1)+Bl      Wl=(nl, n(l-1)) A(l-1)=(n(l-1), m) Bl=(nl, 1) Z1=(nl, m)
+Al  = Relu(Zl)          Al=(nl, m)
+Loss = (AL - Y)^2
+
+dZl = W(l+1).T·dZ(l+1) * gl'(Zl) = dAl*gl'(Zl) dZl=(nl, m)
+dWl = 1/m*dZl·A(l-1).T                         dWl=(nl, m)·(m, n(l-1))=(nl, n(l-1))
+dBl = 1/m*np.sum(dZl, axis=1, keepdims=True)   dBl=(nl, 1)
+dA(l-1) = Wl.T·dZl                             dA(l-1)=(n(l-1), nl)·(nl, m)=(n(l-1), m)
+
+%dAL = dL/dAL = -Y/AL + (1-Y)/(1-AL)
+
+
+
+L=9
+dA9 = dL/dA9 = 2(A9 - Y)
+dZ9 = dA9*Relu'(Z9)
+dW9 = 1/m*dZ9·A8.T
+dB9 = 1/m*np.sum(dZ9)
+dA8 = W9.T·dZ9
+dZ8 = dA8*Relu'(Z8)
+dW8 = 1/m*dZ8·A7.T
+dB8 = 1/m*np.sum(dZ8)
+dA7 = W8.T·dZ8
+
+
+VdW = β1*VdW + (1-β1)*dW
+SdW = β2*SdW + (1-β2)*dW^2  <--- element-wise square
+W -= ⍺*VdWcorr/sqrt(SdWcorr+ε) ≈ ⍺*sqrt(1-β2^t)/(1-β1^t) * VdW/sqrt(SdW+ε)

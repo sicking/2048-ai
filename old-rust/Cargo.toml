@@ -9,6 +9,7 @@ byteorder = "1.0.0"
 getopts = "0.2"
 futures = "0.1.14"
 futures-cpupool = "0.1.5"
+simple_rnd = { path = ../../../simple_rnd }
 
 [profile.release]
 codegen-units = 1
@@ -20,6 +21,10 @@ best-symmetry = []
 [[bin]]
 name = "expmax"
 path = "src/expmax.rs"
+
+[[bin]]
+name = "nn_data"
+path = "src/nn_data.rs"
 
 [[bin]]
 name = "tdlearn"
