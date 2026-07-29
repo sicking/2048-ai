@@ -1,0 +1,12 @@
+[package]
+name = "auto2048"
+version = "0.1.0"
+edition = "2024"
+authors = ["Jonas Sicking <jonas@sicking.cc>"]
+
+[[bin]]
+name = "manual"
+path = "src/manual.rs"
+
+[dependencies]
+getch = "0.1.1"
