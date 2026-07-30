@@ -5,13 +5,11 @@ extern crate std;
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Board(pub u64);
 
-static mut PRINTED_LINES : usize = 0;
-
 impl Board {
-  pub fn print(self, fours: i32, backtrack: bool, extra: &str) {
+  pub fn print(self, overwrite: bool) {
     let nums = ["   ", "  2", "  4", "  8", " 16", " 32", " 64", "128", "256", "512", " 1K", " 2K", " 4K", " 8K", "16K", "32K"];
-    if backtrack && unsafe { PRINTED_LINES != 0 } {
-      print!("\x1b[{}A", unsafe { PRINTED_LINES });
+    if overwrite {
+      print!("\x1b[10A");
     }
     print!("+---+---+---+---+\n");
     for n in 0..16 {
@@ -20,15 +18,7 @@ impl Board {
         print!("|\n+---+---+---+---+\n");
       }
     }
-    println!("Score: {}  ", self.game_score(fours));
-    let mut lines = 10;
-    if extra.len() != 0 {
-      print!("{}", extra);
-      if backtrack {
-        lines += extra.lines().count();
-      }
-    }
-    unsafe { PRINTED_LINES = if backtrack { lines } else { 0 } };
+    println!("Score: {}  ", self.game_score());
   }
 
   pub fn empty(self) -> i32 {
@@ -86,7 +76,7 @@ impl Board {
     Board(self.0 | (val as u64) << (tile * 4))
   }
 
-  pub fn comp_move(&mut self) -> i32 {
+  pub fn comp_move(self) -> Board {
     debug_assert!(self.empty() > 0);
     let size = self.empty();
     let mut n = rng(size);
@@ -99,8 +89,7 @@ impl Board {
       }
     }
     let four = rng(10) == 0;
-    self.0 = self.set_tile(pos, if four { 2 } else { 1 }).0;
-    if four { 1 } else { 0 }
+    self.set_tile(pos, if four { 2 } else { 1 })
   }
 
   pub fn slide(self, dir: i32) -> Board {
@@ -151,7 +140,7 @@ impl Board {
       )
   }
 
-  pub fn game_score(self, fours: i32) -> i32 {
+  pub fn game_score(self) -> i32 {
     let mut score: i32 = 0;
     for pos in 0..16 {
       let val = ((self.0 >> (pos*4)) & 0xf) as i32;
@@ -159,7 +148,7 @@ impl Board {
         score += (val - 1) * (1 << val);
       }
     }
-    score - (fours * 4)
+    score
   }
 
   pub fn transpose(self) -> Board {
@@ -188,16 +177,19 @@ impl Board {
     Board(a1 >> 12 | a2 >> 4 | a3 << 4 | a4 << 12)
   }
 
+  #[cfg(feature = "symmetries")]
   pub fn symmetries(self) -> BoardSymIter {
     BoardSymIter { op: 0, board: self }
   }
 }
 
+#[cfg(feature = "symmetries")]
 pub struct BoardSymIter {
   op: i32,
   board: Board,
 }
 
+#[cfg(feature = "symmetries")]
 impl Iterator for BoardSymIter {
   type Item = Board;
   fn next(&mut self) -> Option<Board> {
@@ -264,6 +256,7 @@ mod tests {
                Board(0x100d_02c0_0b30_a004));
   }
 
+  #[cfg(feature = "symmetries")]
   #[test]
   fn iter() {
     let mut ans = vec![Board(0x1234_0000_0000_0000),
