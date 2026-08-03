@@ -1,4 +1,5 @@
 use auto2048::board::Board;
+use auto2048::board::TILE_STRINGS;
 use auto2048::ntuple::NTuples;
 use std::time::Duration;
 
@@ -33,7 +34,9 @@ fn run_episode(net: &mut NTuples, alpha: f32) -> (i32, i32) {
         max_tile = max_tile.max(next_board.max_val());
 
         let target = match best_move(net, next_board) {
-            Some((_, next_afterstate, next_reward)) => next_reward as f32 + net.value(next_afterstate),
+            Some((_, next_afterstate, next_reward)) => {
+                next_reward as f32 + net.value(next_afterstate)
+            }
             None => 0.0, // next_board is terminal
         };
 
@@ -45,9 +48,8 @@ fn run_episode(net: &mut NTuples, alpha: f32) -> (i32, i32) {
     (score, max_tile)
 }
 
-/// Tile milestones to report reach-rates for, as (log2 exponent, label)
-/// pairs — e.g. exponent 11 is tile value 2048, labeled "2K".
-const MILESTONES: [(i32, &str); 5] = [(11, "2K"), (12, "4K"), (13, "8K"), (14, "16K"), (15, "32K")];
+/// Minimum tile value to report reach-rates for.
+const MIN_MILESTONE: usize = 11;
 
 /// Trains a fresh network for `episodes` self-play games at learning rate
 /// `alpha`, printing average score and each [`MILESTONES`] tile's reach-rate
@@ -55,26 +57,26 @@ const MILESTONES: [(i32, &str); 5] = [(11, "2K"), (12, "4K"), (13, "8K"), (14, "
 fn train(episodes: u32, alpha: f32, weights_path: &str) {
     let mut net = NTuples::new();
     let mut total_score = 0i64;
-    let mut milestone_counts = [0u32; MILESTONES.len()];
+    let mut tile_reached_counts = [0u32; 16];
 
     for ep in 1..=episodes {
         let (score, max_tile) = run_episode(&mut net, alpha);
         total_score += score as i64;
-        for (count, &(exponent, _)) in milestone_counts.iter_mut().zip(&MILESTONES) {
-            if max_tile >= exponent {
-                *count += 1;
-            }
+        for count in &mut tile_reached_counts[0..=(max_tile as usize)] {
+            *count += 1;
         }
 
         if ep % REPORT_INTERVAL == 0 {
             let avg_score = total_score as f64 / REPORT_INTERVAL as f64;
             let mut line = format!("{ep}: Score {avg_score:.0}");
-            let milestones: Vec<String> = milestone_counts
+            let milestones: Vec<String> = tile_reached_counts
                 .iter()
-                .zip(&MILESTONES)
-                .filter(|&(&count, _)| count > 0)
-                .map(|(&count, &(_, label))| {
+                .copied()
+                .enumerate()
+                .filter(|&(tile, count)| tile >= MIN_MILESTONE && count > 0)
+                .map(|(tile, count)| {
                     let pct = (count as f64 / REPORT_INTERVAL as f64 * 100.0).round();
+                    let label = TILE_STRINGS[tile];
                     if pct > 0.0 {
                         format!("{label}: {pct}%")
                     } else {
@@ -89,7 +91,7 @@ fn train(episodes: u32, alpha: f32, weights_path: &str) {
             println!("{line}");
 
             total_score = 0;
-            milestone_counts = [0; MILESTONES.len()];
+            tile_reached_counts = [0u32; 16];
         }
     }
 
@@ -123,7 +125,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.first().map(String::as_str) == Some("watch") {
-        let weights_path = args.get(1).map(String::as_str).unwrap_or(DEFAULT_WEIGHTS_PATH);
+        let weights_path = args
+            .get(1)
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_WEIGHTS_PATH);
         watch(weights_path);
         return;
     }
@@ -132,7 +137,10 @@ fn main() {
         .first()
         .map(|s| s.parse().expect("episodes must be a number"))
         .unwrap_or(DEFAULT_EPISODES);
-    let weights_path = args.get(1).map(String::as_str).unwrap_or(DEFAULT_WEIGHTS_PATH);
+    let weights_path = args
+        .get(1)
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_WEIGHTS_PATH);
 
     train(episodes, DEFAULT_ALPHA, weights_path);
 }

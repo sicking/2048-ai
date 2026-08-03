@@ -10,16 +10,17 @@ extern crate std;
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Board(pub u64);
 
+pub const TILE_STRINGS: [&str; 16] = [
+    "", "2", "4", "8", "16", "32", "64", "128", "256", "512", "1K", "2K", "4K", "8K", "16K", "32K",
+];
+
 impl Board {
     /// Prints the board and its score to the terminal.
     ///
     /// If `overwrite` is true, first moves the cursor up so the previous
     /// call's output is redrawn in place instead of scrolling.
     pub fn print(self, overwrite: bool) {
-        let nums = [
-            "   ", "  2", "  4", "  8", " 16", " 32", " 64", "128", "256", "512", " 1K", " 2K",
-            " 4K", " 8K", "16K", "32K",
-        ];
+        let nums = TILE_STRINGS.map(|s| format!("{:>3}", s));
         if overwrite {
             print!("\x1b[10A");
         }
