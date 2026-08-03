@@ -20,13 +20,12 @@ impl Board {
     /// If `overwrite` is true, first moves the cursor up so the previous
     /// call's output is redrawn in place instead of scrolling.
     pub fn print(self, overwrite: bool) {
-        let nums = TILE_STRINGS.map(|s| format!("{:>3}", s));
         if overwrite {
             print!("\x1b[10A");
         }
         print!("+---+---+---+---+\n");
         for n in 0..16 {
-            print!("|{}", nums[self.get_tile(15 - n) as usize]);
+            print!("|{:>3}", TILE_STRINGS[self.get_tile(15 - n) as usize]);
             if (n % 4) == 3 {
                 print!("|\n+---+---+---+---+\n");
             }

@@ -29,18 +29,32 @@ fn tuple_index(board: Board, positions: &[usize; TUPLE_LEN]) -> usize {
         .fold(0usize, |idx, &p| (idx << 4) | board.get_tile(p as i32) as usize)
 }
 
+/// One weight table entry: the learned value plus the Temporal Coherence
+/// bookkeeping for it, stored together (rather than in separate parallel
+/// arrays) so that a lookup/update touches one contiguous chunk of memory
+/// instead of scattering across multiple large tables.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    /// The learned weight.
+    value: f32,
+    /// Running sum of every signed delta ever applied to `value`.
+    e: f32,
+    /// Running sum of the absolute value of every delta ever applied.
+    a: f32,
+}
+
 /// A linear n-tuple network value function: the estimated value of a board
 /// is the sum, over each tuple in [`TUPLE_DEFS`], of that tuple's weight for
 /// the tile values currently at its board positions.
 pub struct NTuples {
-    weights: Vec<Vec<f32>>,
+    weights: Vec<Vec<Entry>>,
 }
 
 impl NTuples {
     /// Creates a new network with all weights initialized to zero.
     pub fn new() -> Self {
         NTuples {
-            weights: TUPLE_DEFS.iter().map(|_| vec![0.0f32; TABLE_SIZE]).collect(),
+            weights: TUPLE_DEFS.iter().map(|_| vec![Entry::default(); TABLE_SIZE]).collect(),
         }
     }
 
@@ -53,43 +67,58 @@ impl NTuples {
         TUPLE_DEFS
             .iter()
             .zip(&self.weights)
-            .map(|(def, table)| table[tuple_index(board, def)])
+            .map(|(def, table)| table[tuple_index(board, def)].value)
             .sum()
     }
 
     /// Adds `delta` to each tuple's active weight entry for `board` (after
-    /// normalizing it, as in [`NTuples::value`]). This is the TD(0) gradient
-    /// step for a linear model: every active feature moves by the full
-    /// `delta` (typically `learning_rate * td_error`).
+    /// normalizing it, as in [`NTuples::value`]), using Temporal Coherence
+    /// learning (Thill, Bagheri, Koch & Konen 2014): each entry tracks the
+    /// running sum of deltas ever applied to it (`e`) and the running sum of
+    /// their absolute values (`a`), and the actual step applied is `delta`
+    /// scaled by `coherence = |e| / a`. Updates that consistently push the
+    /// same direction keep `coherence` near 1 (a full step, as in plain
+    /// TD(0)); updates that keep flipping sign shrink `coherence` toward 0,
+    /// damping the step. An entry's first-ever update always gets
+    /// `coherence == 1` (`e == delta`, `a == |delta|`), so this is a pure
+    /// generalization of the plain fixed-rate update.
     pub fn update(&mut self, board: Board, delta: f32) {
         let board = board.normalize();
         for (def, table) in TUPLE_DEFS.iter().zip(self.weights.iter_mut()) {
-            table[tuple_index(board, def)] += delta;
+            let entry = &mut table[tuple_index(board, def)];
+            entry.e += delta;
+            entry.a += delta.abs();
+            let coherence = if entry.a > 0.0 { (entry.e / entry.a).abs() } else { 1.0 };
+            entry.value += coherence * delta;
         }
     }
 
-    /// Writes all weight tables to `path` as raw little-endian `f32` bytes,
-    /// in [`TUPLE_DEFS`] order.
+    /// Writes all weight values to `path` as raw little-endian `f32` bytes,
+    /// in [`TUPLE_DEFS`] order. Temporal Coherence bookkeeping (`e`/`a`) is
+    /// training-only state and is not persisted.
     pub fn save(&self, path: &str) -> io::Result<()> {
         let mut f = File::create(path)?;
         for table in &self.weights {
-            for &w in table {
-                f.write_all(&w.to_le_bytes())?;
+            for entry in table {
+                f.write_all(&entry.value.to_le_bytes())?;
             }
         }
         Ok(())
     }
 
-    /// Loads weight tables previously written by [`NTuples::save`] from `path`.
+    /// Loads weight values previously written by [`NTuples::save`] from
+    /// `path`. Temporal Coherence bookkeeping starts fresh (as in
+    /// [`NTuples::new`]), so the first update to each entry after loading
+    /// again gets `coherence == 1`.
     pub fn load(path: &str) -> io::Result<Self> {
         let mut f = File::open(path)?;
         let mut buf = [0u8; 4];
         let mut weights = Vec::with_capacity(TUPLE_DEFS.len());
         for _ in TUPLE_DEFS {
-            let mut table = vec![0.0f32; TABLE_SIZE];
-            for w in table.iter_mut() {
+            let mut table = vec![Entry::default(); TABLE_SIZE];
+            for entry in table.iter_mut() {
                 f.read_exact(&mut buf)?;
-                *w = f32::from_le_bytes(buf);
+                entry.value = f32::from_le_bytes(buf);
             }
             weights.push(table);
         }
@@ -115,6 +144,31 @@ mod tests {
         // A different board with disjoint tuple values doesn't share weights.
         let other = Board(0);
         assert_eq!(net.value(other), 0.0);
+    }
+
+    /// Checks Temporal Coherence behavior: consistent (same-sign) updates
+    /// keep `coherence` at 1, matching a plain sum of the deltas; an update
+    /// that exactly cancels a previous one gets fully damped instead of
+    /// moving the value back down.
+    #[test]
+    fn temporal_coherence() {
+        let board = Board(0x1234_5678_9abc_def0);
+
+        // Two same-sign updates: coherence stays 1 throughout, so the value
+        // is just the sum of the deltas.
+        let mut consistent = NTuples::new();
+        consistent.update(board, 1.0);
+        consistent.update(board, 1.0);
+        assert_eq!(consistent.value(board), TUPLE_DEFS.len() as f32 * 2.0);
+
+        // Two opposite-sign, equal-magnitude updates: the second update's
+        // `e` exactly cancels to 0, so its coherence is 0 and it's fully
+        // damped — the value stays at what the first update alone produced
+        // (1.0 per tuple), not 0.0 as a plain (non-TC) update would give.
+        let mut oscillating = NTuples::new();
+        oscillating.update(board, 1.0);
+        oscillating.update(board, -1.0);
+        assert_eq!(oscillating.value(board), TUPLE_DEFS.len() as f32 * 1.0);
     }
 
     /// Checks that `save()` followed by `load()` reproduces the same values.

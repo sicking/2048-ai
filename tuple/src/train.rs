@@ -4,7 +4,7 @@ use auto2048::ntuple::NTuples;
 use std::time::Duration;
 
 const DEFAULT_EPISODES: u32 = 100_000;
-const DEFAULT_ALPHA: f32 = 0.001;
+const DEFAULT_ALPHA: f32 = 0.025;
 const DEFAULT_WEIGHTS_PATH: &str = "weights.bin";
 const REPORT_INTERVAL: u32 = 1000;
 
