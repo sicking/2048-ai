@@ -211,7 +211,8 @@ impl Board {
         Board(b1 | (b2 >> 24) | (b3 << 24))
     }
 
-    /// Returns the board mirrored horizontally (each row reversed).
+    /// Returns the board reflected across its horizontal centerline (row 0
+    /// swaps with row 3, row 1 with row 2 — i.e. flipped upside-down).
     pub fn flip_horiz(self) -> Board {
         let a1 = self.0 & 0xffff_0000_ffff_0000_u64; // 1030
         let a2 = self.0 & 0x0000_ffff_0000_ffff_u64; // 0204
@@ -219,7 +220,8 @@ impl Board {
         Board(a.rotate_left(16)) // 4321
     }
 
-    /// Returns the board mirrored vertically (each column reversed).
+    /// Returns the board reflected across its vertical centerline (each
+    /// row's tile order reversed left-to-right).
     pub fn flip_vert(self) -> Board {
         let a1 = self.0 & 0xf000_f000_f000_f000_u64;
         let a2 = self.0 & 0x0f00_0f00_0f00_0f00_u64;
@@ -253,6 +255,62 @@ impl Board {
     /// Returns true if the board has no legal moves left (game over).
     pub fn game_over(self) -> bool {
         self.legal_moves().next().is_none()
+    }
+
+    /// Returns a canonical orientation of this board, obtained via flips and
+    /// (possibly) a transpose — never a rotation, so it's cheap and doesn't
+    /// require trying all 8 dihedral symmetries. Boards that are equivalent
+    /// up to this set of transformations normalize to the same result,
+    /// which lets the n-tuple network in [`crate::ntuple`] treat them
+    /// identically instead of learning each orientation separately.
+    ///
+    /// Finds the highest-valued tile and the second-highest-valued tile
+    /// (ties broken in favor of whichever is scanned first from the
+    /// top-left corner), flips the board so the highest tile ends up in the
+    /// top-left quadrant (as close to the top-left corner as flips alone
+    /// can get it), then — if the second-highest tile then falls below the
+    /// main diagonal (the lower-left side of the board) — transposes the
+    /// board so it ends up above the diagonal (the upper-right side)
+    /// instead.
+    pub fn normalize(self) -> Board {
+        // Position (value, tile index) of the highest and second-highest
+        // tiles, scanning from the top-left corner so ties favor the tile
+        // already closest to it.
+        let mut best = (-1, 0);
+        let mut second = (-1, 0);
+        for p in 0..16 {
+            let tile = 15 - p;
+            let val = self.get_tile(tile);
+            if val > best.0 {
+                second = best;
+                best = (val, tile);
+            } else if val > second.0 {
+                second = (val, tile);
+            }
+        }
+
+        // (row, col) of a tile index, 0-based from the top-left corner.
+        fn row_col(tile: i32) -> (i32, i32) {
+            let p = 15 - tile;
+            (p / 4, p % 4)
+        }
+
+        let (best_row, best_col) = row_col(best.1);
+        let (mut second_row, mut second_col) = row_col(second.1);
+
+        let mut board = self;
+        if best_row >= 2 {
+            board = board.flip_horiz();
+            second_row = 3 - second_row;
+        }
+        if best_col >= 2 {
+            board = board.flip_vert();
+            second_col = 3 - second_col;
+        }
+        if second_row > second_col {
+            board = board.transpose();
+        }
+        board
     }
 }
 
@@ -442,6 +500,46 @@ mod tests {
         assert_eq!(after, Board(0x0000_0000_0000_0022));
         assert_eq!(reward, after.game_score() - board.game_score());
         assert_eq!(reward, 8); // two merges of "2" tiles into "4" tiles: 2 * 4
+    }
+
+    /// Checks `normalize()` on a couple of hand-picked boards: an
+    /// already-canonical one (unchanged), and the same position with the
+    /// highest/second-highest tiles at the opposite corners (normalizes to
+    /// the same canonical board).
+    #[test]
+    fn normalize() {
+        let canonical = Board(0xf00e_0000_0000_0000); // tile15=0xf, tile12=0xe
+        assert_eq!(canonical.normalize(), canonical);
+
+        let flipped = Board(0x000e_0000_0000_000f); // tile12=0xe, tile0=0xf
+        assert_eq!(flipped.normalize(), canonical);
+    }
+
+    /// Checks that every flip/transpose combination of a board (all tile
+    /// values distinct, so there's no tie-breaking ambiguity) normalizes to
+    /// the same canonical board.
+    #[test]
+    fn normalize_symmetry_invariance() {
+        let board = Board(0x1234_5678_9abc_def0);
+        let canonical = board.normalize();
+
+        for &h in &[false, true] {
+            for &v in &[false, true] {
+                for &t in &[false, true] {
+                    let mut b = board;
+                    if h {
+                        b = b.flip_horiz();
+                    }
+                    if v {
+                        b = b.flip_vert();
+                    }
+                    if t {
+                        b = b.transpose();
+                    }
+                    assert_eq!(b.normalize(), canonical);
+                }
+            }
+        }
     }
 }
 

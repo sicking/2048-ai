@@ -45,8 +45,11 @@ impl NTuples {
     }
 
     /// Returns the network's estimated value for `board`: the sum of each
-    /// tuple's weight for its active entry on this board.
+    /// tuple's weight for its active entry on this board. `board` is
+    /// normalized first (see [`Board::normalize`]) so that boards equivalent
+    /// up to flips/transpose share the same weights.
     pub fn value(&self, board: Board) -> f32 {
+        let board = board.normalize();
         TUPLE_DEFS
             .iter()
             .zip(&self.weights)
@@ -54,10 +57,12 @@ impl NTuples {
             .sum()
     }
 
-    /// Adds `delta` to each tuple's active weight entry for `board`. This is
-    /// the TD(0) gradient step for a linear model: every active feature
-    /// moves by the full `delta` (typically `learning_rate * td_error`).
+    /// Adds `delta` to each tuple's active weight entry for `board` (after
+    /// normalizing it, as in [`NTuples::value`]). This is the TD(0) gradient
+    /// step for a linear model: every active feature moves by the full
+    /// `delta` (typically `learning_rate * td_error`).
     pub fn update(&mut self, board: Board, delta: f32) {
+        let board = board.normalize();
         for (def, table) in TUPLE_DEFS.iter().zip(self.weights.iter_mut()) {
             table[tuple_index(board, def)] += delta;
         }
