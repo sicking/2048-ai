@@ -1,8 +1,7 @@
-mod board;
-
 extern crate getch;
-use board::Board;
+use auto2048::board::Board;
 
+/// Interactive terminal 2048: WASD to slide, 'q' to quit.
 fn main() -> Result<(), std::io::Error> {
     let mut board = Board(0).comp_move().comp_move();
 

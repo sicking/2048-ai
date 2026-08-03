@@ -8,6 +8,10 @@ authors = ["Jonas Sicking <jonas@sicking.cc>"]
 name = "manual"
 path = "src/manual.rs"
 
+[[bin]]
+name = "train"
+path = "src/train.rs"
+
 [dependencies]
 getch = "0.1.1"
 

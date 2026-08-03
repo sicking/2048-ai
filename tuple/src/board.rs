@@ -2,10 +2,19 @@
 
 extern crate std;
 
+/// A 2048 board packed into a `u64`: 16 tiles of 4 bits each.
+///
+/// Tile `i` occupies bits `[4*i, 4*i+4)`, tile 0 being the lowest nibble.
+/// Each nibble stores the tile's log2 value (0 = empty, 1 = "2", 2 = "4", ...
+/// up to 15 = "32K"), not the raw tile value.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Board(pub u64);
 
 impl Board {
+    /// Prints the board and its score to the terminal.
+    ///
+    /// If `overwrite` is true, first moves the cursor up so the previous
+    /// call's output is redrawn in place instead of scrolling.
     pub fn print(self, overwrite: bool) {
         let nums = [
             "   ", "  2", "  4", "  8", " 16", " 32", " 64", "128", "256", "512", " 1K", " 2K",
@@ -24,7 +33,10 @@ impl Board {
         println!("Score: {}  ", self.game_score());
     }
 
+    /// Returns the number of empty tiles on the board.
     pub fn empty(self) -> i32 {
+        // Naive reference implementation, checked against the bit-trick
+        // result below via `debug_assert!`.
         fn empty_debug(board: Board) -> i32 {
             let mut empty = 0;
             for i in 0..16 {
@@ -43,6 +55,7 @@ impl Board {
         n2 as i32
     }
 
+    /// Returns the number of distinct non-empty tile values present on the board.
     pub fn distinct(self) -> u8 {
         let mut bits = 0usize;
         let mut b = self.0;
@@ -62,6 +75,7 @@ impl Board {
         count
     }
 
+    /// Returns the largest tile's log2 value (e.g. 11 for a "2048" tile).
     pub fn max_val(self) -> i32 {
         let mut max = 0;
         for pos in 0..16 {
@@ -70,16 +84,22 @@ impl Board {
         max
     }
 
+    /// Returns the log2 value stored at tile position `tile` (0..16).
     pub fn get_tile(self, tile: i32) -> i32 {
         debug_assert!(tile >= 0 && tile < 16);
         ((self.0 >> (tile * 4)) & 0xf) as i32
     }
 
+    /// Returns a copy of the board with `val` written into the (currently
+    /// empty) tile position `tile`.
     pub fn set_tile(self, tile: i32, val: i32) -> Board {
         debug_assert_eq!(self.get_tile(tile), 0);
         Board(self.0 | (val as u64) << (tile * 4))
     }
 
+    /// Spawns a random tile (90% a "2", 10% a "4") into a random empty
+    /// position and returns the resulting board. Panics (in debug builds)
+    /// if the board has no empty tiles.
     pub fn comp_move(self) -> Board {
         debug_assert!(self.empty() > 0);
         let size = self.empty();
@@ -96,6 +116,10 @@ impl Board {
         self.set_tile(pos, if four { 2 } else { 1 })
     }
 
+    /// Slides the board in direction `dir` (0 = right, 1 = down, 2 = left,
+    /// 3 = up), merging equal adjacent tiles as in standard 2048. Returns
+    /// the same board unchanged if the move is illegal (nothing to
+    /// slide/merge in that direction).
     pub fn slide(self, dir: i32) -> Board {
         match dir {
             0 => self.slide_right(),
@@ -106,6 +130,9 @@ impl Board {
         }
     }
 
+    /// Slides all tiles downward, merging equal adjacent tiles. Implemented
+    /// by transposing, reusing the row-based `SLIDE_RIGHT_TABLE`, then
+    /// transposing back.
     #[rustfmt::skip]
     pub fn slide_down(self) -> Board {
         let t = self.transpose();
@@ -118,6 +145,9 @@ impl Board {
         .transpose()
     }
 
+    /// Slides all tiles upward, merging equal adjacent tiles. Implemented
+    /// by transposing, reusing the row-based `SLIDE_LEFT_TABLE`, then
+    /// transposing back.
     #[rustfmt::skip]
     pub fn slide_up(self) -> Board {
         let t = self.transpose();
@@ -130,6 +160,8 @@ impl Board {
         .transpose()
     }
 
+    /// Slides all tiles right, merging equal adjacent tiles. Each 16-bit
+    /// row is looked up directly in the precomputed `SLIDE_RIGHT_TABLE`.
     #[rustfmt::skip]
     pub fn slide_right(self) -> Board {
         Board(
@@ -140,6 +172,8 @@ impl Board {
         )
     }
 
+    /// Slides all tiles left, merging equal adjacent tiles. Each 16-bit
+    /// row is looked up directly in the precomputed `SLIDE_LEFT_TABLE`.
     #[rustfmt::skip]
     pub fn slide_left(self) -> Board {
         Board(
@@ -150,6 +184,9 @@ impl Board {
         )
     }
 
+    /// Returns the standard 2048 score for the board: the sum, over every
+    /// tile, of the points that would be earned by merging up to that
+    /// tile's value (`(val - 1) * 2^val`).
     pub fn game_score(self) -> i32 {
         let mut score: i32 = 0;
         for pos in 0..16 {
@@ -161,6 +198,7 @@ impl Board {
         score
     }
 
+    /// Returns the board transposed (rows become columns), via bit-twiddling.
     pub fn transpose(self) -> Board {
         let a1 = self.0 & 0xf0f0_0f0f_f0f0_0f0f_u64;
         let a2 = self.0 & 0x0000_f0f0_0000_f0f0_u64;
@@ -172,6 +210,7 @@ impl Board {
         Board(b1 | (b2 >> 24) | (b3 << 24))
     }
 
+    /// Returns the board mirrored horizontally (each row reversed).
     pub fn flip_horiz(self) -> Board {
         let a1 = self.0 & 0xffff_0000_ffff_0000_u64; // 1030
         let a2 = self.0 & 0x0000_ffff_0000_ffff_u64; // 0204
@@ -179,6 +218,7 @@ impl Board {
         Board(a.rotate_left(16)) // 4321
     }
 
+    /// Returns the board mirrored vertically (each column reversed).
     pub fn flip_vert(self) -> Board {
         let a1 = self.0 & 0xf000_f000_f000_f000_u64;
         let a2 = self.0 & 0x0f00_0f00_0f00_0f00_u64;
@@ -187,12 +227,36 @@ impl Board {
         Board(a1 >> 12 | a2 >> 4 | a3 << 4 | a4 << 12)
     }
 
+    /// Returns an iterator over the board's 8 dihedral symmetries
+    /// (rotations and reflections), one board per iteration.
     #[cfg(feature = "symmetries")]
     pub fn symmetries(self) -> BoardSymIter {
         BoardSymIter { op: 0, board: self }
     }
+
+    /// Returns each legal move as `(direction, afterstate, reward)`, for the
+    /// directions (see [`slide`](Self::slide) for the direction encoding)
+    /// that actually change the board. `reward` is the score gained by that
+    /// move (equivalent to `afterstate.game_score() - self.game_score()`).
+    pub fn legal_moves(self) -> impl Iterator<Item = (i32, Board, i32)> {
+        (0..4).filter_map(move |dir| {
+            let after = self.slide(dir);
+            if after == self {
+                None
+            } else {
+                Some((dir, after, after.game_score() - self.game_score()))
+            }
+        })
+    }
+
+    /// Returns true if the board has no legal moves left (game over).
+    pub fn game_over(self) -> bool {
+        self.legal_moves().next().is_none()
+    }
 }
 
+/// Iterator over a board's 8 dihedral symmetries, returned by
+/// [`Board::symmetries`].
 #[cfg(feature = "symmetries")]
 pub struct BoardSymIter {
     op: i32,
@@ -202,6 +266,9 @@ pub struct BoardSymIter {
 #[cfg(feature = "symmetries")]
 impl Iterator for BoardSymIter {
     type Item = Board;
+
+    /// Applies the next flip/transpose in the sequence and returns the
+    /// resulting board, or `None` after all 8 symmetries have been yielded.
     fn next(&mut self) -> Option<Board> {
         // Might be simper to simply alternate calls to flip_horiz/transpose
         if self.op % 2 == 1 {
@@ -222,6 +289,7 @@ impl Iterator for BoardSymIter {
 mod tests {
     use super::*;
 
+    /// Checks slide_up/down/left/right against hand-computed expected boards.
     #[test]
     fn sliding() {
         assert_eq!(
@@ -274,6 +342,7 @@ mod tests {
         );
     }
 
+    /// Checks flip_vert, flip_horiz, and transpose against expected boards.
     #[test]
     fn flipping() {
         assert_eq!(
@@ -302,6 +371,7 @@ mod tests {
         );
     }
 
+    /// Checks that `symmetries()` yields exactly the 8 expected dihedral transforms.
     #[cfg(feature = "symmetries")]
     #[test]
     fn iter() {
@@ -322,6 +392,7 @@ mod tests {
         assert!(ans.is_empty());
     }
 
+    /// Checks `empty()` and `get_tile()`/`set_tile()` round-tripping.
     #[test]
     fn basic() {
         assert_eq!(Board(0).empty(), 16);
@@ -348,11 +419,41 @@ mod tests {
         assert_eq!(Board(0x0123_4567_89ab_cdef).get_tile(4), 0xb);
         assert_eq!(Board(0x0123_4567_89ab_cdef).get_tile(3), 0xc);
     }
+
+    /// Checks `legal_moves()` and `game_over()` on boards with and without
+    /// available merges, and verifies the reward returned by `legal_moves()`.
+    #[test]
+    fn legal_moves_and_game_over() {
+        // A board with empty tiles always has legal moves and isn't game over.
+        let mergeable = Board(0x0000_0000_0000_0001);
+        assert!(!mergeable.game_over());
+        assert!(mergeable.legal_moves().count() > 0);
+
+        // No empty tiles and no two adjacent tiles are equal: no legal moves.
+        let stuck = Board(0x1234_5678_9abc_defa);
+        assert!(stuck.game_over());
+        assert_eq!(stuck.legal_moves().count(), 0);
+
+        // Reward equals the score gained by the move (merge value only).
+        let board = Board(0x0000_0000_0000_1111);
+        let (dir, after, reward) = board.legal_moves().next().unwrap();
+        assert_eq!(dir, 0); // slide_right
+        assert_eq!(after, Board(0x0000_0000_0000_0022));
+        assert_eq!(reward, after.game_score() - board.game_score());
+        assert_eq!(reward, 8); // two merges of "2" tiles into "4" tiles: 2 * 4
+    }
 }
 
+/// Precomputed slide-right result for every possible 16-bit row (4 tiles).
 const SLIDE_RIGHT_TABLE: [u16; 65536] = compute_slide_table(false);
+/// Precomputed slide-left result for every possible 16-bit row (4 tiles).
 const SLIDE_LEFT_TABLE: [u16; 65536] = compute_slide_table(true);
 
+/// Builds a lookup table mapping every possible 16-bit row (4 tiles, 4 bits
+/// each) to the row that results from sliding and merging it toward one end.
+/// Slide-left rows are computed by reversing, sliding right, and reversing
+/// back (`reverse = true`); `reverse = false` builds the slide-right table
+/// directly.
 const fn compute_slide_table(reverse: bool) -> [u16; 65536] {
     let mut table = [0; 65536];
     let mut n: usize = 0;
@@ -386,6 +487,7 @@ const fn compute_slide_table(reverse: bool) -> [u16; 65536] {
             pos += 1;
         }
 
+        /// Reverses the order of the 4 nibbles within a 16-bit row.
         #[rustfmt::skip]
         const fn reverse_row(row: usize) -> usize {
             ((row & 0xf000) >> 12) |
@@ -406,7 +508,11 @@ const fn compute_slide_table(reverse: bool) -> [u16; 65536] {
     return table;
 }
 
+/// Mutable state for the xorshift PRNG used by [`Board::comp_move`].
 static mut SEED: u32 = 0x17004711;
+
+/// Returns a pseudo-random number in `0..max` using a simple xorshift32
+/// generator seeded from the global, non-reentrant `SEED`.
 fn rng(max: i32) -> i32 {
     let mut x = unsafe { SEED };
     x ^= x << 13;
