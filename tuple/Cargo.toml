@@ -14,6 +14,7 @@ path = "src/train.rs"
 
 [dependencies]
 getch = "0.1.1"
+fastrand = "2"
 
 [features]
 symmetries = []

@@ -508,12 +508,29 @@ const fn compute_slide_table(reverse: bool) -> [u16; 65536] {
     return table;
 }
 
-/// Mutable state for the xorshift PRNG used by [`Board::comp_move`].
-static mut SEED: u32 = 0x17004711;
+/// Mutable state for the xorshift PRNG used by [`Board::comp_move`],
+/// randomly seeded on first use (see [`init_seed`]).
+static mut SEED: u32 = 0;
+
+/// Guards one-time random initialization of `SEED`.
+static SEED_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Seeds `SEED` with a random, non-zero value from `fastrand` the first time
+/// it's called; a no-op on every later call.
+fn init_seed() {
+    SEED_INIT.call_once(|| {
+        // xorshift never advances past a seed of 0, so avoid it.
+        let seed = fastrand::u32(1..=u32::MAX);
+        unsafe {
+            SEED = seed;
+        }
+    });
+}
 
 /// Returns a pseudo-random number in `0..max` using a simple xorshift32
 /// generator seeded from the global, non-reentrant `SEED`.
 fn rng(max: i32) -> i32 {
+    init_seed();
     let mut x = unsafe { SEED };
     x ^= x << 13;
     x ^= x >> 17;
