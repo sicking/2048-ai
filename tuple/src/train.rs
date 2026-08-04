@@ -3,10 +3,10 @@ use auto2048::board::TILE_STRINGS;
 use auto2048::ntuple::NTuples;
 use std::time::Duration;
 
-const DEFAULT_EPISODES: u32 = 100_000;
-const DEFAULT_ALPHA: f32 = 0.025;
+const DEFAULT_EPISODES: u32 = 75_000;
+const DEFAULT_ALPHA: f32 = 0.100;
 const DEFAULT_WEIGHTS_PATH: &str = "weights.bin";
-const REPORT_INTERVAL: u32 = 1000;
+const REPORT_INTERVAL: u32 = 5000;
 
 /// Picks the legal move from `board` that maximizes `reward + value(afterstate)`.
 /// Returns `None` if the board has no legal moves (game over).
