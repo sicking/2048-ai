@@ -1,6 +1,7 @@
 use crate::board::Board;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Number of board positions in each tuple.
 const TUPLE_LEN: usize = 4;
@@ -29,23 +30,50 @@ fn tuple_index(board: Board, positions: &[usize; TUPLE_LEN]) -> usize {
         .fold(0usize, |idx, &p| (idx << 4) | board.get_tile(p as i32) as usize)
 }
 
+/// An `f32` stored atomically, with relaxed (unsynchronized) loads/stores —
+/// used so `NTuples`'s weight tables can be shared and updated concurrently
+/// across threads without locks. `Relaxed` is fine here: training doesn't
+/// need any ordering guarantees relative to other memory, just a
+/// well-defined (non-torn) read/write of each individual value. Concurrent
+/// updates from different threads can still race and lose or clobber each
+/// other's changes — that's an accepted tradeoff for lock-free parallel
+/// training (the "Hogwild!" approach to parallel SGD), not something this
+/// type tries to prevent.
+#[derive(Default)]
+struct AtomicF32(AtomicU32);
+
+impl AtomicF32 {
+    fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    fn set(&self, value: f32) {
+        self.0.store(value.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// One weight table entry: the learned value plus the Temporal Coherence
 /// bookkeeping for it, stored together (rather than in separate parallel
 /// arrays) so that a lookup/update touches one contiguous chunk of memory
 /// instead of scattering across multiple large tables.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Entry {
     /// The learned weight.
-    value: f32,
+    value: AtomicF32,
     /// Running sum of every signed delta ever applied to `value`.
-    e: f32,
+    e: AtomicF32,
     /// Running sum of the absolute value of every delta ever applied.
-    a: f32,
+    a: AtomicF32,
 }
 
 /// A linear n-tuple network value function: the estimated value of a board
 /// is the sum, over each tuple in [`TUPLE_DEFS`], of that tuple's weight for
 /// the tile values currently at its board positions.
+///
+/// `value()`/`update()` both take `&self`, not `&mut self`: weight entries
+/// are stored atomically (see [`AtomicF32`]), so an `NTuples` can be shared
+/// across threads (e.g. via `Arc<NTuples>`) and updated concurrently by all
+/// of them with no locking, for lock-free parallel training.
 pub struct NTuples {
     weights: Vec<Vec<Entry>>,
 }
@@ -54,7 +82,10 @@ impl NTuples {
     /// Creates a new network with all weights initialized to zero.
     pub fn new() -> Self {
         NTuples {
-            weights: TUPLE_DEFS.iter().map(|_| vec![Entry::default(); TABLE_SIZE]).collect(),
+            weights: TUPLE_DEFS
+                .iter()
+                .map(|_| (0..TABLE_SIZE).map(|_| Entry::default()).collect())
+                .collect(),
         }
     }
 
@@ -67,7 +98,7 @@ impl NTuples {
         TUPLE_DEFS
             .iter()
             .zip(&self.weights)
-            .map(|(def, table)| table[tuple_index(board, def)].value)
+            .map(|(def, table)| table[tuple_index(board, def)].value.get())
             .sum()
     }
 
@@ -82,14 +113,23 @@ impl NTuples {
     /// damping the step. An entry's first-ever update always gets
     /// `coherence == 1` (`e == delta`, `a == |delta|`), so this is a pure
     /// generalization of the plain fixed-rate update.
-    pub fn update(&mut self, board: Board, delta: f32) {
+    ///
+    /// Each entry's fields are read and written independently (see
+    /// [`AtomicF32`]), so concurrent calls from multiple threads updating
+    /// the same entry can interleave — e.g. compute `coherence` from a
+    /// stale `e`/`a` pair, or have one thread's write overwrite another's.
+    /// That's an accepted source of noise for lock-free parallel training,
+    /// not a correctness bug to fix here.
+    pub fn update(&self, board: Board, delta: f32) {
         let board = board.normalize();
-        for (def, table) in TUPLE_DEFS.iter().zip(self.weights.iter_mut()) {
-            let entry = &mut table[tuple_index(board, def)];
-            entry.e += delta;
-            entry.a += delta.abs();
-            let coherence = if entry.a > 0.0 { (entry.e / entry.a).abs() } else { 1.0 };
-            entry.value += coherence * delta;
+        for (def, table) in TUPLE_DEFS.iter().zip(&self.weights) {
+            let entry = &table[tuple_index(board, def)];
+            let e = entry.e.get() + delta;
+            let a = entry.a.get() + delta.abs();
+            let coherence = if a > 0.0 { (e / a).abs() } else { 1.0 };
+            entry.value.set(entry.value.get() + coherence * delta);
+            entry.e.set(e);
+            entry.a.set(a);
         }
     }
 
@@ -100,7 +140,7 @@ impl NTuples {
         let mut f = File::create(path)?;
         for table in &self.weights {
             for entry in table {
-                f.write_all(&entry.value.to_le_bytes())?;
+                f.write_all(&entry.value.get().to_le_bytes())?;
             }
         }
         Ok(())
@@ -115,10 +155,10 @@ impl NTuples {
         let mut buf = [0u8; 4];
         let mut weights = Vec::with_capacity(TUPLE_DEFS.len());
         for _ in TUPLE_DEFS {
-            let mut table = vec![Entry::default(); TABLE_SIZE];
-            for entry in table.iter_mut() {
+            let table: Vec<Entry> = (0..TABLE_SIZE).map(|_| Entry::default()).collect();
+            for entry in &table {
                 f.read_exact(&mut buf)?;
-                entry.value = f32::from_le_bytes(buf);
+                entry.value.set(f32::from_le_bytes(buf));
             }
             weights.push(table);
         }
@@ -134,7 +174,7 @@ mod tests {
     /// doesn't leak into boards with disjoint tuple values.
     #[test]
     fn value_and_update() {
-        let mut net = NTuples::new();
+        let net = NTuples::new();
         let board = Board(0x1234_5678_9abc_def0);
         assert_eq!(net.value(board), 0.0);
 
@@ -156,7 +196,7 @@ mod tests {
 
         // Two same-sign updates: coherence stays 1 throughout, so the value
         // is just the sum of the deltas.
-        let mut consistent = NTuples::new();
+        let consistent = NTuples::new();
         consistent.update(board, 1.0);
         consistent.update(board, 1.0);
         assert_eq!(consistent.value(board), TUPLE_DEFS.len() as f32 * 2.0);
@@ -165,7 +205,7 @@ mod tests {
         // `e` exactly cancels to 0, so its coherence is 0 and it's fully
         // damped — the value stays at what the first update alone produced
         // (1.0 per tuple), not 0.0 as a plain (non-TC) update would give.
-        let mut oscillating = NTuples::new();
+        let oscillating = NTuples::new();
         oscillating.update(board, 1.0);
         oscillating.update(board, -1.0);
         assert_eq!(oscillating.value(board), TUPLE_DEFS.len() as f32 * 1.0);
@@ -178,7 +218,7 @@ mod tests {
         let path = dir.join("ntuple_test_weights.bin");
         let path = path.to_str().unwrap();
 
-        let mut net = NTuples::new();
+        let net = NTuples::new();
         net.update(Board(0x1234_5678_9abc_def0), 2.5);
         net.save(path).unwrap();
 

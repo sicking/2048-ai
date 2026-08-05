@@ -1,12 +1,19 @@
 use auto2048::board::Board;
 use auto2048::board::TILE_STRINGS;
 use auto2048::ntuple::NTuples;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 const DEFAULT_EPISODES: u32 = 75_000;
 const DEFAULT_ALPHA: f32 = 0.100;
 const DEFAULT_WEIGHTS_PATH: &str = "weights.bin";
-const REPORT_INTERVAL: u32 = 5000;
+
+/// Number of self-play episodes each worker thread runs before reporting
+/// its batch's stats back to the main thread.
+const BATCH_EPISODES: u32 = 5000;
+
+/// Minimum tile value to report reach-rates for.
+const MIN_MILESTONE: usize = 11;
 
 /// Picks the legal move from `board` that maximizes `reward + value(afterstate)`.
 /// Returns `None` if the board has no legal moves (game over).
@@ -23,7 +30,11 @@ fn best_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32)> {
 /// where `reward'`/`next_afterstate` come from the best move out of the
 /// resulting next state (or a target of 0 if that state is terminal).
 /// Returns the final game score and the highest tile reached.
-fn run_episode(net: &mut NTuples, alpha: f32) -> (i32, i32) {
+///
+/// `net` is only ever accessed through `&NTuples` here, even though this
+/// mutates its weights (see `ntuple.rs`) — that's what lets many of these
+/// run concurrently against the same shared network.
+fn run_episode(net: &NTuples, alpha: f32) -> (i32, i32) {
     let mut board = Board(0).comp_move().comp_move();
     let mut score = 0;
     let mut max_tile = 0;
@@ -48,53 +59,105 @@ fn run_episode(net: &mut NTuples, alpha: f32) -> (i32, i32) {
     (score, max_tile)
 }
 
-/// Minimum tile value to report reach-rates for.
-const MIN_MILESTONE: usize = 11;
+/// Aggregated results from one worker thread's batch of episodes.
+struct BatchStats {
+    episodes: u32,
+    score_sum: i64,
+    tile_reached_counts: [u32; 16],
+}
 
-/// Trains a fresh network for `episodes` self-play games at learning rate
-/// `alpha`, printing average score and each [`MILESTONES`] tile's reach-rate
-/// every [`REPORT_INTERVAL`] episodes, then saves the weights to `weights_path`.
-fn train(episodes: u32, alpha: f32, weights_path: &str) {
-    let mut net = NTuples::new();
-    let mut total_score = 0i64;
-    let mut tile_reached_counts = [0u32; 16];
+/// Runs `episodes` self-play episodes against the shared `net`, in batches
+/// of [`BATCH_EPISODES`], sending each batch's stats over `tx` as soon as
+/// it finishes (rather than waiting for all of `episodes` to complete).
+fn run_worker(net: &NTuples, alpha: f32, episodes: u32, tx: &mpsc::Sender<BatchStats>) {
+    let mut remaining = episodes;
+    while remaining > 0 {
+        let batch_size = remaining.min(BATCH_EPISODES);
+        let mut score_sum = 0i64;
+        let mut tile_reached_counts = [0u32; 16];
 
-    for ep in 1..=episodes {
-        let (score, max_tile) = run_episode(&mut net, alpha);
-        total_score += score as i64;
-        for count in &mut tile_reached_counts[0..=(max_tile as usize)] {
-            *count += 1;
-        }
-
-        if ep % REPORT_INTERVAL == 0 {
-            let avg_score = total_score as f64 / REPORT_INTERVAL as f64;
-            let mut line = format!("{ep}: Score {avg_score:.0}");
-            let milestones: Vec<String> = tile_reached_counts
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|&(tile, count)| tile >= MIN_MILESTONE && count > 0)
-                .map(|(tile, count)| {
-                    let pct = (count as f64 / REPORT_INTERVAL as f64 * 100.0).round();
-                    let label = TILE_STRINGS[tile];
-                    if pct > 0.0 {
-                        format!("{label}: {pct}%")
-                    } else {
-                        format!("{label}: <1%")
-                    }
-                })
-                .collect();
-            if !milestones.is_empty() {
-                line.push_str("  ");
-                line.push_str(&milestones.join(" "));
+        for _ in 0..batch_size {
+            let (score, max_tile) = run_episode(net, alpha);
+            score_sum += score as i64;
+            for count in &mut tile_reached_counts[0..=(max_tile as usize)] {
+                *count += 1;
             }
-            println!("{line}");
-
-            total_score = 0;
-            tile_reached_counts = [0u32; 16];
         }
+
+        let stats = BatchStats { episodes: batch_size, score_sum, tile_reached_counts };
+        if tx.send(stats).is_err() {
+            return; // main thread stopped listening
+        }
+        remaining -= batch_size;
+    }
+}
+
+/// Prints one batch's stats: `total_episodes` (the running total completed
+/// across all worker threads so far, used as this line's label) and, for
+/// just this batch, the average score and each milestone tile's reach-rate.
+fn print_batch_stats(total_episodes: u32, stats: &BatchStats) {
+    let avg_score = stats.score_sum as f64 / stats.episodes as f64;
+    let mut line = format!("{total_episodes}: Score {avg_score:.0}");
+    let milestones: Vec<String> = stats
+        .tile_reached_counts
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(tile, count)| tile >= MIN_MILESTONE && count > 0)
+        .map(|(tile, count)| {
+            let pct = (count as f64 / stats.episodes as f64 * 100.0).round();
+            let label = TILE_STRINGS[tile];
+            if pct > 0.0 {
+                format!("{label}: {pct}%")
+            } else {
+                format!("{label}: <1%")
+            }
+        })
+        .collect();
+    if !milestones.is_empty() {
+        line.push_str("  ");
+        line.push_str(&milestones.join(" "));
+    }
+    println!("{line}");
+}
+
+/// Trains a fresh network for (approximately) `episodes` self-play games at
+/// learning rate `alpha`, split evenly across as many worker threads as
+/// [`std::thread::available_parallelism`] reports. Every thread updates the
+/// same shared [`NTuples`] concurrently with no locking (see `ntuple.rs`);
+/// each reports a batch of [`BATCH_EPISODES`] episodes' stats as soon as
+/// it's done with that batch, printed immediately as it's received (so
+/// lines from different threads interleave rather than waiting for all
+/// threads to reach the same point). Saves the weights to `weights_path`
+/// once every thread has finished.
+fn train(episodes: u32, alpha: f32, weights_path: &str) {
+    let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let episodes_per_thread = episodes.div_ceil(num_threads as u32);
+    println!("training on {num_threads} thread(s)");
+
+    let net = Arc::new(NTuples::new());
+    let (tx, rx) = mpsc::channel();
+
+    let handles: Vec<_> = (0..num_threads)
+        .map(|_| {
+            let net = Arc::clone(&net);
+            let tx = tx.clone();
+            std::thread::spawn(move || run_worker(&net, alpha, episodes_per_thread, &tx))
+        })
+        .collect();
+    drop(tx); // so `rx`'s iterator ends once every worker's sender is dropped
+
+    let mut total_episodes = 0;
+    for stats in rx {
+        total_episodes += stats.episodes;
+        print_batch_stats(total_episodes, &stats);
     }
 
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let net = Arc::try_unwrap(net).unwrap_or_else(|_| panic!("a worker thread outlived its join"));
     net.save(weights_path)
         .unwrap_or_else(|e| panic!("failed to save weights to {weights_path}: {e}"));
     println!("saved weights to {weights_path}");
