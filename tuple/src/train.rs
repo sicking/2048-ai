@@ -16,13 +16,16 @@ const BATCH_EPISODES: u32 = 5000;
 const MIN_MILESTONE: usize = 11;
 
 /// Picks the legal move from `board` that maximizes `reward + value(afterstate)`.
-/// Returns `None` if the board has no legal moves (game over).
-fn best_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32)> {
+/// Returns `(direction, afterstate, reward, value(afterstate))`, or `None`
+/// if the board has no legal moves (game over). The returned value is
+/// `net.value(afterstate)` alone (not combined with `reward`) so callers
+/// can reuse it directly instead of calling `net.value()` on the same
+/// board again.
+fn best_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32, f32)> {
     board
         .legal_moves()
-        .map(|(dir, after, reward)| (dir, after, reward, reward as f32 + net.value(after)))
-        .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap())
-        .map(|(dir, after, reward, _)| (dir, after, reward))
+        .map(|(dir, after, reward)| (dir, after, reward, net.value(after)))
+        .max_by(|a, b| (a.2 as f32 + a.3).partial_cmp(&(b.2 as f32 + b.3)).unwrap())
 }
 
 /// Plays one self-play game using `best_move`, applying an afterstate TD(0)
@@ -39,19 +42,19 @@ fn run_episode(net: &NTuples, alpha: f32) -> (i32, i32) {
     let mut score = 0;
     let mut max_tile = 0;
 
-    while let Some((_, afterstate, reward)) = best_move(net, board) {
+    while let Some((_, afterstate, reward, afterstate_value)) = best_move(net, board) {
         score += reward;
         let next_board = afterstate.comp_move();
         max_tile = max_tile.max(next_board.max_val());
 
         let target = match best_move(net, next_board) {
-            Some((_, next_afterstate, next_reward)) => {
-                next_reward as f32 + net.value(next_afterstate)
+            Some((_, _, next_reward, next_afterstate_value)) => {
+                next_reward as f32 + next_afterstate_value
             }
             None => 0.0, // next_board is terminal
         };
 
-        let td_error = target - net.value(afterstate);
+        let td_error = target - afterstate_value;
         net.update(afterstate, alpha * td_error);
         board = next_board;
     }
@@ -172,7 +175,7 @@ fn watch(weights_path: &str) {
     let mut board = Board(0).comp_move().comp_move();
     board.print(false);
 
-    while let Some((_, afterstate, _)) = best_move(&net, board) {
+    while let Some((_, afterstate, _, _)) = best_move(&net, board) {
         std::thread::sleep(Duration::from_millis(200));
         board = afterstate.comp_move();
         board.print(true);
