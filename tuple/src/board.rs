@@ -84,6 +84,26 @@ impl Board {
         max
     }
 
+    /// Returns this board's "carousel" stage (Jaśkowski 2017): the sum,
+    /// over every tile valued "2048" or more, of how many "2048"s worth of
+    /// value it represents — a "2048" tile contributes 1, a "4096"
+    /// contributes 2, an "8192" contributes 4, and so on, doubling per tile
+    /// level. E.g. a board with one "8192" tile and one "2048" tile is
+    /// stage 5 (4 + 1). Used to bucket self-play boards for Carousel
+    /// Shaping (see `train.rs`), which starts some training episodes
+    /// mid-game from a previously-seen board at a given stage instead of
+    /// always from empty.
+    pub fn stage(self) -> i32 {
+        let mut stage = 0;
+        for pos in 0..16 {
+            let val = self.get_tile(pos);
+            if val >= 11 {
+                stage += 1 << (val - 11);
+            }
+        }
+        stage
+    }
+
     /// Returns the log2 value stored at tile position `tile` (0..16).
     pub fn get_tile(self, tile: i32) -> i32 {
         debug_assert!(tile >= 0 && tile < 16);
@@ -476,6 +496,20 @@ mod tests {
         assert_eq!(Board(0x0123_4567_89ab_cdef).get_tile(5), 0xa);
         assert_eq!(Board(0x0123_4567_89ab_cdef).get_tile(4), 0xb);
         assert_eq!(Board(0x0123_4567_89ab_cdef).get_tile(3), 0xc);
+    }
+
+    /// Checks `stage()` at, just below, and above the "2048" threshold.
+    #[test]
+    fn stage() {
+        assert_eq!(Board(0).stage(), 0);
+        assert_eq!(Board(0xa000_0000_0000_0000).stage(), 0); // 1024, not yet a stage
+        assert_eq!(Board(0xb000_0000_0000_0000).stage(), 1); // 2048
+        assert_eq!(Board(0xc000_0000_0000_0000).stage(), 2); // 4096
+        assert_eq!(Board(0xf000_0000_0000_0000).stage(), 16); // 32K = 16 "2048"s
+
+        // An 8192 tile (worth 4) plus a separate 2048 tile (worth 1) is
+        // stage 5, not just the max tile's own stage (4).
+        assert_eq!(Board(0xd000_b000_0000_0000).stage(), 5);
     }
 
     /// Checks `legal_moves()` and `game_over()` on boards with and without

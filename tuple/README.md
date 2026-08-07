@@ -9,10 +9,11 @@ The project has three parts:
 
 - **`src/board.rs`** — the game itself: a `Board` packed into a `u64` (16
   tiles, 4 bits each, storing log2 tile values), with fast table-driven slide
-  moves, scoring, helpers for move/game-over enumeration, and
+  moves, scoring, helpers for move/game-over enumeration,
   `Board::normalize()`, which canonicalizes a board's orientation (via flips
   and, if needed, a transpose) so that positions equivalent up to reflection
-  are treated identically by the n-tuple network.
+  are treated identically by the n-tuple network, and `Board::stage()`, used
+  by Carousel Shaping (see below) to bucket boards by progress.
 - **`src/ntuple.rs`** — `NTuples`, a linear n-tuple network value function
   over 8 tuples (the board's 4 rows and 4 columns), used to estimate how good
   a board position is. Trained with **Temporal Coherence (TC) learning**
@@ -60,6 +61,32 @@ reports back to the main thread in batches (see `BATCH_EPISODES` in
 different threads interleave rather than waiting for every thread to reach
 the same point.
 
+### Carousel Shaping
+
+Normally almost every self-play episode starts from an empty board, so
+high-value late-game situations (a board with an "8192" tile, say) are only
+reached rarely, deep into long episodes — most training time goes into
+re-learning the early game over and over. "Carousel Shaping" (Jaśkowski
+2017) fixes this by occasionally starting an episode mid-game instead.
+
+Each board has a `Board::stage()`: the sum, over every tile valued "2048" or
+more, of how many "2048"s worth of value it represents (a "2048" tile is
+worth 1, a "4096" worth 2, an "8192" worth 4, and so on) — so a board's
+stage only goes up as the game progresses. Each worker thread keeps its own
+set of fixed-capacity (1000-board) ring buffers, one per stage it's ever
+reached, and records a board into the appropriate buffer whenever a move
+raises the stage above anything seen before. Each thread then cycles its
+episodes' starting boards through stage 0 (empty), a random board from
+stage 1, from stage 2, and so on up through the highest stage it's recorded
+so far, before wrapping back to empty and repeating — so the cycle grows
+over the course of a run as higher stages are first reached.
+
+Because most episodes now start mid-game rather than from empty, `train`'s
+printed stats only count episodes that happened to start from empty (see
+"Running" below) — otherwise a run that started already holding an "8192"
+tile would trivially count as "reaching" it, and its score wouldn't reflect
+the game from the beginning.
+
 ## Building
 
 ```
@@ -97,19 +124,23 @@ Two modes, selected by the first argument:
     to `75000`.
   - `weights_path` — file to save the trained network weights to. Optional,
     defaults to `weights.bin`.
-  - Prints which thread count it's using, then a compact stats line from
-    each thread every time it finishes a batch of episodes: the average
-    score for that batch, plus the percentage of games in it that reached
-    each "big" tile milestone (2K, 4K, 8K, ...) at least once, e.g.:
+  - Prints which thread count it's using, then a compact stats line every
+    time a thread finishes a batch of episodes that started from an empty
+    board (see "Carousel Shaping" above — most episodes don't, and aren't
+    counted here, so this represents a smaller, slower-growing number than
+    the total episodes actually being run): the average score for that
+    batch, plus the percentage of games in it that reached each "big" tile
+    milestone (2K, 4K, 8K, ...) at least once, e.g.:
     ```
     training on 8 thread(s)
     51000: Score 27324  2K: 95% 4K: 10%
     ```
-    The leading number is the running total of episodes completed across
-    all threads so far, not a per-thread count. A milestone is only shown
-    once it's been reached in that batch (so the line stays short early in
-    training), and shows `<1%` rather than `0%` when it's been reached but
-    rounds down. Saves the weights once every thread has finished.
+    The leading number is the running total of from-empty episodes
+    completed across all threads so far, not a per-thread count and not a
+    count of every episode run. A milestone is only shown once it's been
+    reached in that batch (so the line stays short early in training), and
+    shows `<1%` rather than `0%` when it's been reached but rounds down.
+    Saves the weights once every thread has finished.
 
   Example — train for 500,000 episodes and save to `my_weights.bin`:
   ```
@@ -137,5 +168,6 @@ cargo test
 ```
 
 Runs the unit tests for board mechanics (slides, flips, scoring, move
-enumeration, normalization) and the n-tuple network (value/update, TC
-learning behavior, save/load round-trip).
+enumeration, normalization, carousel staging), the n-tuple network
+(value/update, TC learning behavior, save/load round-trip), and `train`'s
+carousel stage buffers.
