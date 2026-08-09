@@ -12,8 +12,10 @@ The project has three parts:
   moves, scoring, helpers for move/game-over enumeration,
   `Board::normalize()`, which canonicalizes a board's orientation (via flips
   and, if needed, a transpose) so that positions equivalent up to reflection
-  are treated identically by the n-tuple network, and `Board::stage()`, used
-  by Carousel Shaping (see below) to bucket boards by progress.
+  are treated identically by the n-tuple network, `Board::stage()`, used by
+  Carousel Shaping (see below) to bucket boards by progress, and
+  `Board::random_start()`, a fresh empty board with the game's usual two
+  starting tiles spawned.
 - **`src/ntuple.rs`** — `NTuples`, a linear n-tuple network value function
   over 8 tuples (the board's 4 rows and 4 columns), used to estimate how good
   a board position is. Trained with **Temporal Coherence (TC) learning**
@@ -100,8 +102,17 @@ progress regardless of where the episode started.
 ## Building
 
 ```
-cargo build --release
+cargo build
 ```
+
+`Cargo.toml` sets `[profile.dev]` to full optimization with
+debug-assertions/overflow-checks off (same as `--release`) — training is
+CPU-bound enough that an unoptimized build isn't practical, so plain
+`cargo build`/`cargo run` already run at release speed; `--release` still
+works too, it's just no longer necessary. `[profile.test]` turns
+debug-assertions/overflow-checks back on for `cargo test`, so the
+`debug_assert!`s in `board.rs` and integer overflow are still caught when
+testing, without slowing down actual training runs.
 
 Dependencies are minimal: `getch` (keyboard input for `manual`) and
 `fastrand` (used once, to seed `board.rs`'s internal PRNG randomly at
@@ -112,22 +123,23 @@ startup) — no ML or serialization crates.
 ### `manual` — play interactively
 
 ```
-cargo run --release --bin manual
+cargo run --bin manual
 ```
 
 Takes no arguments. Controls: `w`/`a`/`s`/`d` to slide up/left/down/right,
 `q` to quit. The board is redrawn in place after each move.
 
-### `train` — train the AI, or watch it play
+### `train` — train the AI, watch it play, or evaluate it
 
 ```
-cargo run --release --bin train [episodes] [weights_path]
-cargo run --release --bin train watch [weights_path]
+cargo run --bin train [episodes] [weights_path]
+cargo run --bin train watch [weights_path]
+cargo run --bin train stats [episodes] [weights_path]
 ```
 
-Two modes, selected by the first argument:
+Three modes, selected by the first argument:
 
-- **Training** (default): `cargo run --release --bin train [episodes] [weights_path]`
+- **Training** (default): `cargo run --bin train [episodes] [weights_path]`
   - `episodes` — number of self-play games to train for, split evenly across
     all worker threads (see "Multithreading" above) — so the actual number
     run is rounded up to a multiple of the thread count. Optional, defaults
@@ -158,10 +170,10 @@ Two modes, selected by the first argument:
 
   Example — train for 500,000 episodes and save to `my_weights.bin`:
   ```
-  cargo run --release --bin train 500000 my_weights.bin
+  cargo run --bin train 500000 my_weights.bin
   ```
 
-- **Watch**: `cargo run --release --bin train watch [weights_path]`
+- **Watch**: `cargo run --bin train watch [weights_path]`
   - `weights_path` — file to load previously trained weights from. Optional,
     defaults to `weights.bin`.
   - Loads the network and plays one game greedily, animating the board to
@@ -169,11 +181,29 @@ Two modes, selected by the first argument:
 
   Example — watch the network trained above play:
   ```
-  cargo run --release --bin train watch my_weights.bin
+  cargo run --bin train watch my_weights.bin
   ```
 
-Always use `--release` for training — the value function is evaluated many
-times per move, and a debug build is dramatically slower.
+- **Stats**: `cargo run --bin train stats [episodes] [weights_path]`
+  - `episodes` — number of fresh-start games to evaluate, split evenly
+    across all worker threads like training does. Optional, defaults to
+    `75000`.
+  - `weights_path` — file to load the network to evaluate from. Optional,
+    defaults to `weights.bin`.
+  - Loads the network and plays that many games from empty, *without*
+    updating it (pure evaluation — unlike training, the weights file isn't
+    touched), then prints one summary line in the same format as training's
+    from-empty stats, e.g.:
+    ```
+    100000 episodes  Score:40802  2K: 71% 4K: 35% 8K: 3%
+    ```
+    Useful for getting a clean read on how well a trained network actually
+    plays, without Carousel Shaping's mid-game starts diluting the numbers.
+
+  Example — evaluate `my_weights.bin` over 200,000 fresh games:
+  ```
+  cargo run --bin train stats 200000 my_weights.bin
+  ```
 
 ## Testing
 

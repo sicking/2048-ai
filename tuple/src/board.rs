@@ -136,6 +136,12 @@ impl Board {
         self.set_tile(pos, if four { 2 } else { 1 })
     }
 
+    /// Returns a fresh starting board: empty, with two random tiles spawned
+    /// (via [`Board::comp_move`]), as a new game of 2048 begins.
+    pub fn random_start() -> Board {
+        Board(0).comp_move().comp_move()
+    }
+
     /// Slides the board in direction `dir` (0 = right, 1 = down, 2 = left,
     /// 3 = up), merging equal adjacent tiles as in standard 2048. Returns
     /// the same board unchanged if the move is illegal (nothing to

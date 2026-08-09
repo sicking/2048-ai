@@ -172,33 +172,17 @@ fn best_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32, f32)> {
 /// applying an afterstate TD(0) update after every move: `V(afterstate) +=
 /// alpha * (reward' + V(next_afterstate) - V(afterstate))`, where
 /// `reward'`/`next_afterstate` come from the best move out of the resulting
-/// next state (or a target of 0 if that state is terminal). Returns this
-/// episode's own score (i.e. not counting whatever score a non-empty
-/// `start` already represents), the highest tile reached, and whether the
-/// episode's stage (see [`Board::stage`]) ever exceeded `start`'s.
+/// next state (or a target of 0 if that state is terminal). Returns the
+/// final (game-over) board.
 ///
 /// Whenever a move reaches a new stage, the resulting board is recorded
 /// into `stages` (Carousel Shaping, see [`StageBuffers`]) so a later
-/// episode can start from it instead of from empty. Since a board's stage
-/// never decreases as it's played, `board`'s stage is always >= `start`'s,
-/// so this same check also tells us whether the episode ever exceeded
-/// `start`'s stage (the first time it does, `board`'s stage still equals
-/// `start`'s, since this is the first increase of the whole episode).
-fn run_episode(
-    net: &NTuples,
-    alpha: f32,
-    start: Board,
-    stages: &mut StageBuffers,
-) -> (i32, i32, bool) {
+/// episode can start from it instead of from empty.
+fn run_episode(net: &NTuples, alpha: f32, start: Board, stages: &mut StageBuffers) -> Board {
     let mut board = start;
-    let mut score = 0;
-    let mut max_tile = 0;
-    let mut advanced = false;
 
     while let Some((_, afterstate, reward, afterstate_value)) = best_move(net, board) {
-        score += reward;
         let next_board = afterstate.comp_move();
-        max_tile = max_tile.max(next_board.max_val());
 
         // A move can only cross into a higher carousel stage if it scored
         // at least 2048 points — the minimum possible reward for a merge
@@ -208,7 +192,6 @@ fn run_episode(
             let new_stage = next_board.stage();
             if new_stage > board.stage() {
                 stages.push(new_stage, next_board);
-                advanced = true;
             }
         }
 
@@ -224,7 +207,7 @@ fn run_episode(
         board = next_board;
     }
 
-    (score, max_tile, advanced)
+    board
 }
 
 /// Aggregated results from one worker thread's reporting window: every
@@ -283,12 +266,13 @@ fn run_worker(net: &NTuples, alpha: f32, episodes: u32, tx: &mpsc::Sender<BatchS
         } else {
             stages.sample(requested_stage)
         }
-        .unwrap_or_else(|| Board(0).comp_move().comp_move());
+        .unwrap_or_else(Board::random_start);
 
-        let (score, max_tile, advanced) = run_episode(net, alpha, start, &mut stages);
+        let final_board = run_episode(net, alpha, start, &mut stages);
         stats.total_episodes += 1;
 
         let start_stage = start.stage() as usize;
+        let advanced = final_board.stage() > start.stage();
         difficulty.update(start_stage, advanced);
 
         if stats.stage_started.len() <= start_stage {
@@ -298,8 +282,9 @@ fn run_worker(net: &NTuples, alpha: f32, episodes: u32, tx: &mpsc::Sender<BatchS
         stats.stage_started[start_stage] += 1;
 
         if start_stage == 0 {
-            stats.stage0_score_sum += score as i64;
-            for count in &mut stats.stage0_tile_reached_counts[0..=(max_tile as usize)] {
+            stats.stage0_score_sum += final_board.game_score() as i64;
+            for count in &mut stats.stage0_tile_reached_counts[0..=(final_board.max_val() as usize)]
+            {
                 *count += 1;
             }
         } else if advanced {
@@ -319,6 +304,45 @@ fn run_worker(net: &NTuples, alpha: f32, episodes: u32, tx: &mpsc::Sender<BatchS
     }
 }
 
+/// Formats the average score and each "big" tile milestone's reach-rate
+/// over `episodes` from-empty games (`score_sum`/`tile_reached_counts`
+/// having been accumulated the same way as [`BatchStats`]'s from-empty
+/// fields), e.g. `"Score:33672  2K: 66% 4K: 24%"`. Returns `None` if
+/// `episodes == 0` (nothing to report yet).
+fn format_score_stats(
+    episodes: u32,
+    score_sum: i64,
+    tile_reached_counts: &[u32; 16],
+) -> Option<String> {
+    if episodes == 0 {
+        return None;
+    }
+
+    let avg_score = score_sum as f64 / episodes as f64;
+    let mut line = format!("Score:{avg_score:.0}");
+
+    let milestones: Vec<String> = tile_reached_counts
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(tile, count)| tile >= MIN_MILESTONE && count > 0)
+        .map(|(tile, count)| {
+            let pct = (count as f64 / episodes as f64 * 100.0).round();
+            let label = TILE_STRINGS[tile];
+            if pct > 0.0 {
+                format!("{label}: {pct}%")
+            } else {
+                format!("{label}: <1%")
+            }
+        })
+        .collect();
+    if !milestones.is_empty() {
+        line.push_str("  ");
+        line.push_str(&milestones.join(" "));
+    }
+    Some(line)
+}
+
 /// Prints one batch's stats: `total_episodes` (the running total of every
 /// episode run so far, across all worker threads and stages, used as this
 /// line's label) and, for just this batch, the from-empty episode count,
@@ -329,30 +353,13 @@ fn print_batch_stats(total_episodes: u64, stats: &BatchStats) {
     let stage0_episodes = stats.stage_started.first().copied().unwrap_or(0);
     let mut line = format!("Episodes: {total_episodes}\n Stage 0 Episodes:{stage0_episodes} ");
 
-    if stage0_episodes > 0 {
-        let avg_score = stats.stage0_score_sum as f64 / stage0_episodes as f64;
-        line.push_str(&format!(" Score:{avg_score:.0}"));
-
-        let milestones: Vec<String> = stats
-            .stage0_tile_reached_counts
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(tile, count)| tile >= MIN_MILESTONE && count > 0)
-            .map(|(tile, count)| {
-                let pct = (count as f64 / stage0_episodes as f64 * 100.0).round();
-                let label = TILE_STRINGS[tile];
-                if pct > 0.0 {
-                    format!("{label}: {pct}%")
-                } else {
-                    format!("{label}: <1%")
-                }
-            })
-            .collect();
-        if !milestones.is_empty() {
-            line.push_str("  ");
-            line.push_str(&milestones.join(" "));
-        }
+    if let Some(score_stats) = format_score_stats(
+        stage0_episodes,
+        stats.stage0_score_sum,
+        &stats.stage0_tile_reached_counts,
+    ) {
+        line.push(' ');
+        line.push_str(&score_stats);
     }
 
     let transitions: Vec<String> = stats
@@ -435,7 +442,7 @@ fn watch(weights_path: &str) {
     let net = NTuples::load(weights_path)
         .unwrap_or_else(|e| panic!("failed to load weights from {weights_path}: {e}"));
 
-    let mut board = Board(0).comp_move().comp_move();
+    let mut board = Board::random_start();
     board.print(false);
 
     while let Some((_, afterstate, _, _)) = best_move(&net, board) {
@@ -447,9 +454,83 @@ fn watch(weights_path: &str) {
     println!("Game over. Score: {}", board.game_score());
 }
 
+/// Plays one game purely greedily via `best_move` (`net` is never updated —
+/// no learning happens), starting from a fresh empty board. Returns the
+/// final (game-over) board, from which callers can read off this episode's
+/// score (`final.game_score()`) and highest tile reached (`final.max_val()`).
+fn play_episode(net: &NTuples) -> Board {
+    let mut board = Board::random_start();
+    while let Some((_, afterstate, _, _)) = best_move(net, board) {
+        board = afterstate.comp_move();
+    }
+    board
+}
+
+/// Loads a saved network from `weights_path` and plays (approximately)
+/// `episodes` games from empty, split evenly across as many threads as
+/// [`std::thread::available_parallelism`] reports, *without* updating the
+/// network (pure evaluation — see [`play_episode`]), then prints the
+/// aggregate stats: the same average-score/milestone-reach-rate numbers
+/// `train` prints for its from-empty episodes (see [`format_score_stats`]),
+/// but computed here from every episode, since every episode starts empty
+/// in this mode.
+fn stats(episodes: u32, weights_path: &str) {
+    let net = Arc::new(
+        NTuples::load(weights_path)
+            .unwrap_or_else(|e| panic!("failed to load weights from {weights_path}: {e}")),
+    );
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let episodes_per_thread = episodes.div_ceil(num_threads as u32);
+
+    let handles: Vec<_> = (0..num_threads)
+        .map(|_| {
+            let net = Arc::clone(&net);
+            std::thread::spawn(move || {
+                let mut score_sum = 0i64;
+                let mut tile_reached_counts = [0u32; 16];
+                for _ in 0..episodes_per_thread {
+                    let final_board = play_episode(&net);
+                    let score = final_board.game_score();
+                    let max_tile = final_board.max_val();
+                    score_sum += score as i64;
+                    for count in &mut tile_reached_counts[0..=(max_tile as usize)] {
+                        *count += 1;
+                    }
+                }
+                (score_sum, tile_reached_counts)
+            })
+        })
+        .collect();
+
+    let mut score_sum = 0i64;
+    let mut tile_reached_counts = [0u32; 16];
+    for handle in handles {
+        let (thread_score_sum, thread_tile_reached_counts) = handle.join().unwrap();
+        score_sum += thread_score_sum;
+        for (total, count) in tile_reached_counts
+            .iter_mut()
+            .zip(thread_tile_reached_counts)
+        {
+            *total += count;
+        }
+    }
+
+    let total_episodes = episodes_per_thread * num_threads as u32;
+    match format_score_stats(total_episodes, score_sum, &tile_reached_counts) {
+        Some(line) => println!("{total_episodes} episodes  {line}"),
+        None => println!("0 episodes"),
+    }
+}
+
 /// Entry point. Usage:
 /// - `train [episodes] [weights_path]` — run self-play TD(0) training.
 /// - `train watch [weights_path]` — load saved weights and watch a greedy game.
+/// - `train stats [episodes] [weights_path]` — load saved weights and play
+///   `episodes` greedy games from empty (no learning), printing the
+///   aggregate score/milestone stats.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -459,6 +540,19 @@ fn main() {
             .map(String::as_str)
             .unwrap_or(DEFAULT_WEIGHTS_PATH);
         watch(weights_path);
+        return;
+    }
+
+    if args.first().map(String::as_str) == Some("stats") {
+        let episodes = args
+            .get(1)
+            .map(|s| s.parse().expect("episodes must be a number"))
+            .unwrap_or(DEFAULT_EPISODES);
+        let weights_path = args
+            .get(2)
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_WEIGHTS_PATH);
+        stats(episodes, weights_path);
         return;
     }
 
