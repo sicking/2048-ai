@@ -56,8 +56,8 @@ of the updates can be lost, or a read can observe a value from partway
 through another thread's update. That's an accepted, intentional tradeoff —
 individual lost/torn updates are noise at this scale, and skipping any
 locking is what makes multithreaded training actually faster. Each thread
-reports back to the main thread in batches (see `BATCH_EPISODES` in
-`train.rs`), printed as soon as they're received, so stats lines from
+reports back to the main thread every `BATCH_EPISODES` episodes it runs
+(see `train.rs`), printed as soon as they're received, so stats lines from
 different threads interleave rather than waiting for every thread to reach
 the same point.
 
@@ -82,10 +82,13 @@ so far, before wrapping back to empty and repeating — so the cycle grows
 over the course of a run as higher stages are first reached.
 
 Because most episodes now start mid-game rather than from empty, `train`'s
-printed stats only count episodes that happened to start from empty (see
-"Running" below) — otherwise a run that started already holding an "8192"
-tile would trivially count as "reaching" it, and its score wouldn't reflect
-the game from the beginning.
+score/milestone stats (see "Running" below) are only computed from episodes
+that happened to start from empty — otherwise a run that started already
+holding an "8192" tile would trivially count as "reaching" it, and its
+score wouldn't reflect the game from the beginning. For every other stage,
+what's reported instead is the percentage of episodes started there that
+advanced to a higher stage before ending, which is a meaningful measure of
+progress regardless of where the episode started.
 
 ## Building
 
@@ -124,23 +127,27 @@ Two modes, selected by the first argument:
     to `75000`.
   - `weights_path` — file to save the trained network weights to. Optional,
     defaults to `weights.bin`.
-  - Prints which thread count it's using, then a compact stats line every
-    time a thread finishes a batch of episodes that started from an empty
-    board (see "Carousel Shaping" above — most episodes don't, and aren't
-    counted here, so this represents a smaller, slower-growing number than
-    the total episodes actually being run): the average score for that
-    batch, plus the percentage of games in it that reached each "big" tile
-    milestone (2K, 4K, 8K, ...) at least once, e.g.:
+  - Prints which thread count it's using, then a few-line stats block every
+    time a thread finishes a batch of `BATCH_EPISODES` episodes (of any
+    starting stage — see "Carousel Shaping" above), e.g.:
     ```
     training on 8 thread(s)
-    51000: Score 27324  2K: 95% 4K: 10%
+    Episodes: 50000
+     Stage 0 Episodes:313  Score:33672  2K: 66% 4K: 24%
+     S1: 28% S2: 40% S3: <1% S4: 20% S5: <1% S6: 2% S7: <1%
     ```
-    The leading number is the running total of from-empty episodes
-    completed across all threads so far, not a per-thread count and not a
-    count of every episode run. A milestone is only shown once it's been
-    reached in that batch (so the line stays short early in training), and
-    shows `<1%` rather than `0%` when it's been reached but rounds down.
-    Saves the weights once every thread has finished.
+    Only `Episodes:` is a running total (of every episode run so far,
+    across all threads and starting stages) — everything else is just for
+    that one batch, not accumulated. `Stage 0 Episodes:` is how many of
+    that batch's episodes started from an empty board; the score and "big"
+    tile milestones (2K, 4K, 8K, ...) after it are computed only from those
+    (a milestone is only shown once it's been reached in the batch, and
+    shows `<1%` rather than `0%` when reached but rounding down; if a batch
+    happens to have no from-empty episodes at all, this whole line is
+    omitted). `SN: X%` — one per stage that had any episodes start from it
+    — is the percentage of episodes starting at stage `N` that advanced to
+    a higher one before ending. Saves the weights once every thread has
+    finished.
 
   Example — train for 500,000 episodes and save to `my_weights.bin`:
   ```

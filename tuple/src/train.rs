@@ -105,19 +105,26 @@ fn best_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32, f32)> {
 /// `reward'`/`next_afterstate` come from the best move out of the resulting
 /// next state (or a target of 0 if that state is terminal). Returns this
 /// episode's own score (i.e. not counting whatever score a non-empty
-/// `start` already represents) and the highest tile reached.
+/// `start` already represents), the highest tile reached, and whether the
+/// episode's stage (see [`Board::stage`]) ever exceeded `start`'s.
 ///
-/// Whenever a move reaches a new [`Board::stage`], the resulting board is
-/// recorded into `stages` (Carousel Shaping, see [`StageBuffers`]) so a
-/// later episode can start from it instead of from empty.
-///
-/// `net` is only ever accessed through `&NTuples` here, even though this
-/// mutates its weights (see `ntuple.rs`) — that's what lets many of these
-/// run concurrently against the same shared network.
-fn run_episode(net: &NTuples, alpha: f32, start: Board, stages: &mut StageBuffers) -> (i32, i32) {
+/// Whenever a move reaches a new stage, the resulting board is recorded
+/// into `stages` (Carousel Shaping, see [`StageBuffers`]) so a later
+/// episode can start from it instead of from empty. Since a board's stage
+/// never decreases as it's played, `board`'s stage is always >= `start`'s,
+/// so this same check also tells us whether the episode ever exceeded
+/// `start`'s stage (the first time it does, `board`'s stage still equals
+/// `start`'s, since this is the first increase of the whole episode).
+fn run_episode(
+    net: &NTuples,
+    alpha: f32,
+    start: Board,
+    stages: &mut StageBuffers,
+) -> (i32, i32, bool) {
     let mut board = start;
     let mut score = 0;
     let mut max_tile = 0;
+    let mut advanced = false;
 
     while let Some((_, afterstate, reward, afterstate_value)) = best_move(net, board) {
         score += reward;
@@ -132,6 +139,7 @@ fn run_episode(net: &NTuples, alpha: f32, start: Board, stages: &mut StageBuffer
             let new_stage = next_board.stage();
             if new_stage > board.stage() {
                 stages.push(new_stage, next_board);
+                advanced = true;
             }
         }
 
@@ -147,28 +155,41 @@ fn run_episode(net: &NTuples, alpha: f32, start: Board, stages: &mut StageBuffer
         board = next_board;
     }
 
-    (score, max_tile)
+    (score, max_tile, advanced)
 }
 
-/// Aggregated results from one worker thread's batch of episodes.
+/// Aggregated results from one worker thread's reporting window: every
+/// episode run in the window (of any starting stage), plus, broken out
+/// separately, stats for just the from-empty (stage 0) ones in it and, for
+/// every other stage, how many episodes started there and how many of
+/// those advanced past their starting stage.
+#[derive(Default)]
 struct BatchStats {
-    episodes: u32,
-    score_sum: i64,
-    tile_reached_counts: [u32; 16],
+    /// Every episode run this window, regardless of starting stage.
+    total_episodes: u32,
+    stage0_score_sum: i64,
+    stage0_tile_reached_counts: [u32; 16],
+    /// `stage_started[stage]` = how many episodes started at `stage`
+    /// (including stage 0, the empty board) this window.
+    stage_started: Vec<u32>,
+    /// `stage_transitions[stage]` = how many episodes that started at
+    /// `stage` advanced past it during play, this window. Always 0 at
+    /// index 0 — stage-0 episodes are tracked via `stage0_score_sum`/
+    /// `stage0_tile_reached_counts` instead, which are far more
+    /// informative than a single advanced-or-not bit for them.
+    stage_transitions: Vec<u32>,
 }
 
-/// Runs `episodes` self-play episodes against the shared `net`, sending
-/// stats over `tx` in batches of [`BATCH_EPISODES]` as soon as each batch
-/// finishes (rather than waiting for all of `episodes` to complete).
-///
-/// Only episodes that start from the empty board are counted toward those
-/// batches — carousel-started episodes (see below) don't represent a full
-/// game, so mixing their scores/milestones in would misrepresent both
-/// (their score wouldn't include whatever the seed board already earned,
-/// and they'd trivially "reach" whatever tile the seed board started with).
-/// This keeps the reported stats a simple, direct read on how well the
-/// network plays from a blank slate, at the cost of them representing a
-/// smaller fraction of the total episodes actually run.
+/// Runs `episodes` self-play episodes against the shared `net`. Reports a
+/// window's [`BatchStats`] over `tx` every [`BATCH_EPISODES`] episodes
+/// (or fewer, for a final partial window at the end), regardless of how
+/// many of those started from empty — carousel-started episodes don't
+/// represent a full game, so their score/milestones aren't mixed into
+/// `stage0_score_sum`/`stage0_tile_reached_counts` (their score wouldn't
+/// include whatever the seed board already earned, and they'd trivially
+/// "reach" whatever tile the seed board started with) — instead, each
+/// stage they start from bumps that stage's counter in `stage_started`,
+/// and, if the episode advances past it, in `stage_transitions` too.
 ///
 /// Maintains its own [`StageBuffers`] (Carousel Shaping) across the whole
 /// run and cycles each episode's starting board through stages 0
@@ -181,10 +202,7 @@ struct BatchStats {
 /// just starts empty too.
 fn run_worker(net: &NTuples, alpha: f32, episodes: u32, tx: &mpsc::Sender<BatchStats>) {
     let mut stages = StageBuffers::new();
-
-    let mut score_sum = 0i64;
-    let mut tile_reached_counts = [0u32; 16];
-    let mut stage0_episodes = 0u32;
+    let mut stats = BatchStats::default();
 
     for episode_index in 0..episodes {
         let max_stage = stages.max_populated_stage();
@@ -192,71 +210,95 @@ fn run_worker(net: &NTuples, alpha: f32, episodes: u32, tx: &mpsc::Sender<BatchS
         let start = if slot == 0 { None } else { stages.sample(slot) }
             .unwrap_or_else(|| Board(0).comp_move().comp_move());
 
-        let (score, max_tile) = run_episode(net, alpha, start, &mut stages);
-        if slot != 0 {
-            continue; // not a from-empty episode; don't count it in the stats
+        let (score, max_tile, advanced) = run_episode(net, alpha, start, &mut stages);
+        stats.total_episodes += 1;
+
+        let start_stage = start.stage() as usize;
+        if stats.stage_started.len() <= start_stage {
+            stats.stage_started.resize(start_stage + 1, 0);
+            stats.stage_transitions.resize(start_stage + 1, 0);
+        }
+        stats.stage_started[start_stage] += 1;
+
+        if start_stage == 0 {
+            stats.stage0_score_sum += score as i64;
+            for count in &mut stats.stage0_tile_reached_counts[0..=(max_tile as usize)] {
+                *count += 1;
+            }
+        } else if advanced {
+            stats.stage_transitions[start_stage] += 1;
         }
 
-        score_sum += score as i64;
-        for count in &mut tile_reached_counts[0..=(max_tile as usize)] {
-            *count += 1;
-        }
-        stage0_episodes += 1;
-
-        if stage0_episodes == BATCH_EPISODES {
-            let stats = BatchStats {
-                episodes: stage0_episodes,
-                score_sum,
-                tile_reached_counts,
-            };
-            if tx.send(stats).is_err() {
+        if stats.total_episodes == BATCH_EPISODES {
+            if tx.send(std::mem::take(&mut stats)).is_err() {
                 return; // main thread stopped listening
             }
-            score_sum = 0;
-            tile_reached_counts = [0u32; 16];
-            stage0_episodes = 0;
         }
     }
 
-    // Report any leftover partial batch rather than silently dropping it.
-    if stage0_episodes > 0 {
-        let stats = BatchStats {
-            episodes: stage0_episodes,
-            score_sum,
-            tile_reached_counts,
-        };
+    // Report any leftover partial window rather than silently dropping it.
+    if stats.total_episodes > 0 {
         let _ = tx.send(stats);
     }
 }
 
-/// Prints one batch's stats: `total_episodes` (the running total of
-/// from-empty episodes completed across all worker threads so far, used as
-/// this line's label — not the total of *all* episodes run, which is
-/// larger once carousel-started ones are counted too) and, for just this
-/// batch, the average score and each milestone tile's reach-rate.
-fn print_batch_stats(total_episodes: u32, stats: &BatchStats) {
-    let avg_score = stats.score_sum as f64 / stats.episodes as f64;
-    let mut line = format!("{total_episodes}: Score {avg_score:.0}");
-    let milestones: Vec<String> = stats
-        .tile_reached_counts
+/// Prints one batch's stats: `total_episodes` (the running total of every
+/// episode run so far, across all worker threads and stages, used as this
+/// line's label) and, for just this batch, the from-empty episode count,
+/// average score, milestone reach-rates, and — for every other stage any
+/// episode in this batch started from — what percentage of those episodes
+/// advanced past it.
+fn print_batch_stats(total_episodes: u64, stats: &BatchStats) {
+    let stage0_episodes = stats.stage_started.first().copied().unwrap_or(0);
+    let mut line = format!("Episodes: {total_episodes}\n Stage 0 Episodes:{stage0_episodes} ");
+
+    if stage0_episodes > 0 {
+        let avg_score = stats.stage0_score_sum as f64 / stage0_episodes as f64;
+        line.push_str(&format!(" Score:{avg_score:.0}"));
+
+        let milestones: Vec<String> = stats
+            .stage0_tile_reached_counts
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(tile, count)| tile >= MIN_MILESTONE && count > 0)
+            .map(|(tile, count)| {
+                let pct = (count as f64 / stage0_episodes as f64 * 100.0).round();
+                let label = TILE_STRINGS[tile];
+                if pct > 0.0 {
+                    format!("{label}: {pct}%")
+                } else {
+                    format!("{label}: <1%")
+                }
+            })
+            .collect();
+        if !milestones.is_empty() {
+            line.push_str("  ");
+            line.push_str(&milestones.join(" "));
+        }
+    }
+
+    let transitions: Vec<String> = stats
+        .stage_started
         .iter()
-        .copied()
+        .zip(&stats.stage_transitions)
         .enumerate()
-        .filter(|&(tile, count)| tile >= MIN_MILESTONE && count > 0)
-        .map(|(tile, count)| {
-            let pct = (count as f64 / stats.episodes as f64 * 100.0).round();
-            let label = TILE_STRINGS[tile];
+        .skip(1) // stage 0 is covered above, not here
+        .filter(|&(_, (&started, _))| started > 0)
+        .map(|(stage, (&started, &advanced))| {
+            let pct = (advanced as f64 / started as f64 * 100.0).round();
             if pct > 0.0 {
-                format!("{label}: {pct}%")
+                format!("S{stage}: {pct}%")
             } else {
-                format!("{label}: <1%")
+                format!("S{stage}: <1%")
             }
         })
         .collect();
-    if !milestones.is_empty() {
-        line.push_str("  ");
-        line.push_str(&milestones.join(" "));
+    if !transitions.is_empty() {
+        line.push_str("\n ");
+        line.push_str(&transitions.join(" "));
     }
+
     println!("{line}");
 }
 
@@ -264,15 +306,17 @@ fn print_batch_stats(total_episodes: u32, stats: &BatchStats) {
 /// learning rate `alpha`, split evenly across as many worker threads as
 /// [`std::thread::available_parallelism`] reports. Every thread updates the
 /// same shared [`NTuples`] concurrently with no locking (see `ntuple.rs`);
-/// each reports a batch of [`BATCH_EPISODES`] from-empty episodes' stats as
-/// soon as it's done with that batch, printed immediately as it's received
-/// (so lines from different threads interleave rather than waiting for all
-/// threads to reach the same point). Each thread also cycles its episodes'
-/// starting boards through its own [`StageBuffers`] (Carousel Shaping) to
-/// give training more practice at late-game situations — those
-/// carousel-started episodes aren't from-empty, so they run alongside but
-/// aren't reflected in the printed stats (see [`run_worker`]). Saves the
-/// weights to `weights_path` once every thread has finished.
+/// each reports a window of [`BatchStats`] as soon as it's done with
+/// [`BATCH_EPISODES`] episodes (of any starting stage), printed immediately
+/// as it's received (so lines from different threads interleave rather
+/// than waiting for all threads to reach the same point) — see
+/// [`run_worker`]/[`print_batch_stats`] for what's tracked. Only the total
+/// episode count printed is a running total across the whole run; every
+/// other number in a printed line is just for that one window. Each thread
+/// also cycles its episodes' starting boards through its own
+/// [`StageBuffers`] (Carousel Shaping) to give training more practice at
+/// late-game situations. Saves the weights to `weights_path` once every
+/// thread has finished.
 fn train(episodes: u32, alpha: f32, weights_path: &str) {
     let num_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -292,9 +336,9 @@ fn train(episodes: u32, alpha: f32, weights_path: &str) {
         .collect();
     drop(tx); // so `rx`'s iterator ends once every worker's sender is dropped
 
-    let mut total_episodes = 0;
+    let mut total_episodes = 0u64;
     for stats in rx {
-        total_episodes += stats.episodes;
+        total_episodes += stats.total_episodes as u64;
         print_batch_stats(total_episodes, &stats);
     }
 
