@@ -18,3 +18,21 @@ fastrand = "2"
 
 [features]
 symmetries = []
+
+[profile.dev]
+# Training is CPU-bound and slow enough that an unoptimized build isn't
+# practical, so make plain `cargo build`/`cargo run` (no --release needed)
+# match release build performance: full optimization, and debug-assertions/
+# overflow-checks off (this also means the debug_assert!s in board.rs no
+# longer run in plain builds, same as they already didn't under --release).
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.test]
+# `cargo test` otherwise inherits [profile.dev] as-is, including the
+# debug-assertions/overflow-checks it turns off above — turn them back on
+# here so `cargo test` still catches the debug_assert!s in board.rs and any
+# integer overflow, while keeping dev's opt-level = 3 for fast test runs.
+debug-assertions = true
+overflow-checks = true
