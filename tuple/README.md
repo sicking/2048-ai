@@ -75,11 +75,18 @@ worth 1, a "4096" worth 2, an "8192" worth 4, and so on) — so a board's
 stage only goes up as the game progresses. Each worker thread keeps its own
 set of fixed-capacity (1000-board) ring buffers, one per stage it's ever
 reached, and records a board into the appropriate buffer whenever a move
-raises the stage above anything seen before. Each thread then cycles its
-episodes' starting boards through stage 0 (empty), a random board from
-stage 1, from stage 2, and so on up through the highest stage it's recorded
-so far, before wrapping back to empty and repeating — so the cycle grows
-over the course of a run as higher stages are first reached.
+raises the stage above anything seen before.
+
+Rather than cycling through stages evenly, each thread also keeps a
+`StageDifficulty`: a per-stage exponential moving average of how often
+episodes starting there go on to advance past it, persisting for the whole
+run. Every new episode's starting stage (0 = empty, up to the highest stage
+reached so far) is a weighted random pick favoring stages with a *lower*
+advancement rate, so training time is spent where the network is currently
+struggling rather than split evenly regardless of difficulty — a stage it
+already handles reliably still gets sampled occasionally (a small weight
+floor prevents it from being starved entirely), just far less often than
+one it's stuck on.
 
 Because most episodes now start mid-game rather than from empty, `train`'s
 score/milestone stats (see "Running" below) are only computed from episodes
@@ -177,4 +184,4 @@ cargo test
 Runs the unit tests for board mechanics (slides, flips, scoring, move
 enumeration, normalization, carousel staging), the n-tuple network
 (value/update, TC learning behavior, save/load round-trip), and `train`'s
-carousel stage buffers.
+carousel stage buffers and difficulty-weighted stage sampling.

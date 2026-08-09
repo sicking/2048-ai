@@ -86,6 +86,75 @@ impl StageBuffers {
     }
 }
 
+/// Decay rate for each stage's advancement-rate EMA (see
+/// [`StageDifficulty`]): how much weight a single episode's outcome carries
+/// in the running average.
+const STAGE_DIFFICULTY_EMA_BETA: f32 = 0.02;
+
+/// Floor on a stage's sampling weight (see
+/// [`StageDifficulty::choose_stage`]) so a currently-"solved" stage
+/// (`success_rate` near 1) still gets sampled occasionally instead of
+/// being starved entirely — e.g. in case it gets harder later as the
+/// boards carouseled through it shift with the rest of training.
+const STAGE_DIFFICULTY_MIN_WEIGHT: f32 = 0.05;
+
+/// Per-thread "curriculum" state that persists for the worker's whole run
+/// (unlike the windowed [`BatchStats`]): an exponential moving average of
+/// each stage's advancement rate, used to weight which stage each new
+/// episode starts from (see [`run_worker`]) — harder stages (lower
+/// advancement rate) get proportionally more episodes, so training time
+/// goes where the network is currently struggling instead of being spread
+/// evenly across stages regardless of difficulty.
+struct StageDifficulty {
+    /// `success_rate[stage]`, in `[0, 1]`. A stage that's never been tried
+    /// starts at 0.0 (treated as maximally "hard"/high priority) rather
+    /// than some neutral guess, since a stage just reached for the first
+    /// time is, almost by definition, at the current frontier of the
+    /// network's ability.
+    success_rate: Vec<f32>,
+}
+
+impl StageDifficulty {
+    fn new() -> Self {
+        StageDifficulty {
+            success_rate: Vec::new(),
+        }
+    }
+
+    /// Picks which stage (0..=`max_stage`) the next episode should start
+    /// from: a weighted random choice, weighting stage `s` proportional to
+    /// `max(1 - success_rate[s], STAGE_DIFFICULTY_MIN_WEIGHT)`.
+    fn choose_stage(&mut self, max_stage: usize) -> usize {
+        if self.success_rate.len() <= max_stage {
+            self.success_rate.resize(max_stage + 1, 0.0);
+        }
+
+        let weights: Vec<f32> = self.success_rate[..=max_stage]
+            .iter()
+            .map(|&rate| (1.0 - rate).max(STAGE_DIFFICULTY_MIN_WEIGHT))
+            .collect();
+        let total: f32 = weights.iter().sum();
+
+        let mut r = fastrand::f32() * total;
+        for (stage, &weight) in weights.iter().enumerate() {
+            if r < weight {
+                return stage;
+            }
+            r -= weight;
+        }
+        max_stage // fallback for float-rounding at the very end of the range
+    }
+
+    /// Updates `stage`'s EMA with one episode's outcome.
+    fn update(&mut self, stage: usize, advanced: bool) {
+        if self.success_rate.len() <= stage {
+            self.success_rate.resize(stage + 1, 0.0);
+        }
+        let rate = &mut self.success_rate[stage];
+        *rate += STAGE_DIFFICULTY_EMA_BETA * (advanced as u8 as f32 - *rate);
+    }
+}
+
 /// Picks the legal move from `board` that maximizes `reward + value(afterstate)`.
 /// Returns `(direction, afterstate, reward, value(afterstate))`, or `None`
 /// if the board has no legal moves (game over). The returned value is
@@ -191,29 +260,37 @@ struct BatchStats {
 /// stage they start from bumps that stage's counter in `stage_started`,
 /// and, if the episode advances past it, in `stage_transitions` too.
 ///
-/// Maintains its own [`StageBuffers`] (Carousel Shaping) across the whole
-/// run and cycles each episode's starting board through stages 0
-/// (empty) up to the highest stage reached so far: the 1st episode starts
-/// empty, the 2nd from a random stage-1 board, the 3rd from stage 2, and so
-/// on up to [`StageBuffers::max_populated_stage`], then wraps back to empty
-/// — so the cycle length grows over the run as higher stages are first
-/// reached. An intermediate stage can occasionally have nothing recorded
-/// (see `StageBuffers::max_populated_stage`), in which case that episode
-/// just starts empty too.
+/// Maintains its own [`StageBuffers`] (Carousel Shaping) and
+/// [`StageDifficulty`] across the whole run: each episode's starting stage
+/// is a weighted random pick over 0..=[`StageBuffers::max_populated_stage`]
+/// (0 = empty), favoring stages the network is currently struggling to
+/// advance past — so the set of candidate stages grows as higher ones are
+/// first reached, but which one gets picked each time is driven by
+/// difficulty, not a fixed rotation. An intermediate stage can occasionally
+/// have nothing recorded (see `StageBuffers::max_populated_stage`), in
+/// which case that episode starts empty instead, same as if stage 0 had
+/// been picked directly.
 fn run_worker(net: &NTuples, alpha: f32, episodes: u32, tx: &mpsc::Sender<BatchStats>) {
     let mut stages = StageBuffers::new();
+    let mut difficulty = StageDifficulty::new();
     let mut stats = BatchStats::default();
 
-    for episode_index in 0..episodes {
+    for _ in 0..episodes {
         let max_stage = stages.max_populated_stage();
-        let slot = episode_index as usize % (max_stage + 1);
-        let start = if slot == 0 { None } else { stages.sample(slot) }
-            .unwrap_or_else(|| Board(0).comp_move().comp_move());
+        let requested_stage = difficulty.choose_stage(max_stage);
+        let start = if requested_stage == 0 {
+            None
+        } else {
+            stages.sample(requested_stage)
+        }
+        .unwrap_or_else(|| Board(0).comp_move().comp_move());
 
         let (score, max_tile, advanced) = run_episode(net, alpha, start, &mut stages);
         stats.total_episodes += 1;
 
         let start_stage = start.stage() as usize;
+        difficulty.update(start_stage, advanced);
+
         if stats.stage_started.len() <= start_stage {
             stats.stage_started.resize(start_stage + 1, 0);
             stats.stage_transitions.resize(start_stage + 1, 0);
@@ -442,5 +519,48 @@ mod tests {
         assert_eq!(stages.sample(3), None);
         assert!(stages.sample(1).is_some());
         assert!(stages.sample(5).is_some());
+    }
+
+    /// Checks `StageDifficulty`'s EMA: a stage that's never been updated
+    /// has no entry yet; after one `update(s, true)`, `success_rate` moves
+    /// from 0.0 toward 1.0 by exactly `STAGE_DIFFICULTY_EMA_BETA`; repeated
+    /// `true` updates keep climbing toward 1.0, and a `false` update brings
+    /// it back down.
+    #[test]
+    fn stage_difficulty_ema() {
+        let mut difficulty = StageDifficulty::new();
+        assert_eq!(difficulty.success_rate.get(2), None);
+
+        difficulty.update(2, true);
+        assert_eq!(difficulty.success_rate[2], STAGE_DIFFICULTY_EMA_BETA);
+
+        for _ in 0..1000 {
+            difficulty.update(2, true);
+        }
+        assert!(difficulty.success_rate[2] > 0.99);
+
+        difficulty.update(2, false);
+        assert!(difficulty.success_rate[2] < 0.99);
+    }
+
+    /// Checks that `choose_stage()` favors harder stages: with one stage's
+    /// EMA driven high (easy) and another's kept at 0 (hard), sampling many
+    /// times picks the harder stage substantially more often.
+    #[test]
+    fn stage_difficulty_favors_harder_stages() {
+        let mut difficulty = StageDifficulty::new();
+        for _ in 0..1000 {
+            difficulty.update(0, true); // easy: success_rate -> ~1.0
+            difficulty.update(1, false); // hard: success_rate stays 0.0
+        }
+
+        // Weight ratio is STAGE_DIFFICULTY_MIN_WEIGHT (stage 0, floored)
+        // to 1.0 (stage 1) — 1:20 with the current constants — so the
+        // harder stage should dominate by a wide margin.
+        let mut counts = [0u32; 2];
+        for _ in 0..2000 {
+            counts[difficulty.choose_stage(1)] += 1;
+        }
+        assert!(counts[1] > counts[0] * 2);
     }
 }
