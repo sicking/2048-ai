@@ -446,9 +446,9 @@ fn watch(weights_path: &str) {
     board.print(false);
 
     while let Some((_, afterstate, _, _)) = best_move(&net, board) {
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(100));
         board = afterstate.comp_move();
-        board.print(true);
+        board.normalize().print(true);
     }
 
     println!("Game over. Score: {}", board.game_score());

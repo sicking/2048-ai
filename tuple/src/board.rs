@@ -6,7 +6,9 @@ extern crate std;
 ///
 /// Tile `i` occupies bits `[4*i, 4*i+4)`, tile 0 being the lowest nibble.
 /// Each nibble stores the tile's log2 value (0 = empty, 1 = "2", 2 = "4", ...
-/// up to 15 = "32K"), not the raw tile value.
+/// up to 15 = "32K"), not the raw tile value. Tiles are laid out row-major
+/// from the top-left corner: tile 0 is the top-left board position, tile 15
+/// the bottom-right, row = `tile / 4`, column = `tile % 4`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Board(pub u64);
 
@@ -25,7 +27,7 @@ impl Board {
         }
         print!("+---+---+---+---+\n");
         for n in 0..16 {
-            print!("|{:>3}", TILE_STRINGS[self.get_tile(15 - n) as usize]);
+            print!("|{:>3}", TILE_STRINGS[self.get_tile(n) as usize]);
             if (n % 4) == 3 {
                 print!("|\n+---+---+---+---+\n");
             }
@@ -293,18 +295,17 @@ impl Board {
     /// (ties broken in favor of whichever is scanned first from the
     /// top-left corner), flips the board so the highest tile ends up in the
     /// top-left quadrant (as close to the top-left corner as flips alone
-    /// can get it), then — if the second-highest tile then falls below the
-    /// main diagonal (the lower-left side of the board) — transposes the
-    /// board so it ends up above the diagonal (the upper-right side)
-    /// instead.
+    /// can get it), then transposes if needed so the highest tile ends up
+    /// on or above the main diagonal (the upper-right side of the board) —
+    /// and, if it's exactly on the diagonal, so the second-highest tile
+    /// ends up on or above the diagonal too.
     pub fn normalize(self) -> Board {
         // Position (value, tile index) of the highest and second-highest
         // tiles, scanning from the top-left corner so ties favor the tile
         // already closest to it.
         let mut best = (-1, 0);
         let mut second = (-1, 0);
-        for p in 0..16 {
-            let tile = 15 - p;
+        for tile in 0..16 {
             let val = self.get_tile(tile);
             if val > best.0 {
                 second = best;
@@ -316,23 +317,26 @@ impl Board {
 
         // (row, col) of a tile index, 0-based from the top-left corner.
         fn row_col(tile: i32) -> (i32, i32) {
-            let p = 15 - tile;
-            (p / 4, p % 4)
+            (tile / 4, tile % 4)
         }
 
-        let (best_row, best_col) = row_col(best.1);
+        let (mut best_row, mut best_col) = row_col(best.1);
         let (mut second_row, mut second_col) = row_col(second.1);
 
         let mut board = self;
         if best_row >= 2 {
             board = board.flip_horiz();
+            best_row = 3 - best_row;
             second_row = 3 - second_row;
         }
         if best_col >= 2 {
             board = board.flip_vert();
+            best_col = 3 - best_col;
             second_col = 3 - second_col;
         }
-        if second_row > second_col {
+        if best_row > best_col {
+            board = board.transpose();
+        } else if best_row == best_col && second_row > second_col {
             board = board.transpose();
         }
         board
@@ -547,11 +551,64 @@ mod tests {
     /// the same canonical board).
     #[test]
     fn normalize() {
-        let canonical = Board(0xf00e_0000_0000_0000); // tile15=0xf, tile12=0xe
+        let canonical = Board(0x0000_0000_0000_e00f); // tile0=0xf, tile3=0xe
         assert_eq!(canonical.normalize(), canonical);
 
-        let flipped = Board(0x000e_0000_0000_000f); // tile12=0xe, tile0=0xf
+        let flipped = Board(0xf00e_0000_0000_0000); // tile15=0xf, tile12=0xe
         assert_eq!(flipped.normalize(), canonical);
+    }
+
+    /// Checks that `normalize()` always leaves the highest-valued tile on
+    /// or above the main diagonal (row <= col, the "upper-right" side of
+    /// the board), no matter which of the 16 positions it started at.
+    #[test]
+    fn normalize_best_tile_upper_right() {
+        for start in 0..16 {
+            let board = Board(0).set_tile(start, 0xf);
+            let normalized = board.normalize();
+            let best = (0..16).find(|&t| normalized.get_tile(t) == 0xf).unwrap();
+            let (row, col) = (best / 4, best % 4);
+            assert!(
+                row <= col,
+                "start={start}: best tile ended up at ({row},{col}) in {normalized:?}"
+            );
+        }
+    }
+
+    /// Checks that the second-highest tile's position only affects the
+    /// transpose decision when the highest tile sits exactly on the main
+    /// diagonal — if the highest tile is already strictly on one side of
+    /// the diagonal, its own position alone decides, regardless of where
+    /// the second-highest tile is.
+    #[test]
+    fn normalize_second_tile_only_breaks_diagonal_tie() {
+        // Highest tile on the diagonal (row 1, col 1); second tile below
+        // the diagonal (row 1, col 0) triggers a transpose...
+        let second_below = Board(0).set_tile(5, 0xf).set_tile(4, 0xe);
+        assert_eq!(
+            second_below.normalize(),
+            Board(0).set_tile(5, 0xf).set_tile(1, 0xe)
+        );
+
+        // ...but a second tile already on or above the diagonal (row 0,
+        // col 1) doesn't.
+        let second_above = Board(0).set_tile(5, 0xf).set_tile(1, 0xe);
+        assert_eq!(second_above.normalize(), second_above);
+
+        // Highest tile already strictly above the diagonal (row 0, col 1):
+        // no transpose, even though the second tile (row 1, col 0) is below
+        // it — which would trigger a transpose if the highest tile were on
+        // the diagonal instead, as in `second_below` above.
+        let best_above = Board(0).set_tile(1, 0xf).set_tile(4, 0xe);
+        assert_eq!(best_above.normalize(), best_above);
+
+        // Highest tile strictly below the diagonal (row 1, col 0): a
+        // transpose happens regardless of where the second tile is.
+        let best_below = Board(0).set_tile(4, 0xf).set_tile(1, 0xe);
+        assert_eq!(
+            best_below.normalize(),
+            Board(0).set_tile(1, 0xf).set_tile(4, 0xe)
+        );
     }
 
     /// Checks that every flip/transpose combination of a board (all tile
