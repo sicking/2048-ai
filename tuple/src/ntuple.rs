@@ -1,12 +1,13 @@
 use crate::board::Board;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The board positions (see [`Board`] layout) making up each tuple: the 4
-/// rows and 4 columns of the board. Tuples may have different lengths; each
-/// tuple's weight table size is derived from its own length (see
-/// [`table_size`]).
+/// The board positions (see [`Board`] layout) making up each tuple: a mix of
+/// L-shaped and rectangular hexominoes plus 2x2 squares, rather than plain
+/// rows/columns, so each tuple captures 2D adjacency instead of a single
+/// straight line. Tuples may have different lengths; each tuple's weight
+/// table size is derived from its own length (see [`table_size`]).
 pub const TUPLE_DEFS: &[&[usize]] = &[
     &[0, 1, 2, 3, 4, 5],
     &[0, 1, 2, 3, 7, 6],
@@ -139,22 +140,28 @@ impl NTuples {
     /// Writes all weight values to `path` as raw little-endian `f32` bytes,
     /// in [`TUPLE_DEFS`] order. Temporal Coherence bookkeeping (`e`/`a`) is
     /// training-only state and is not persisted.
+    ///
+    /// Buffered (see [`BufWriter`]): with tables now in the tens of millions
+    /// of entries (the hexomino tuples' `16^6` tables), writing one raw
+    /// syscall per 4-byte value was the dominant cost.
     pub fn save(&self, path: &str) -> io::Result<()> {
-        let mut f = File::create(path)?;
+        let mut f = BufWriter::new(File::create(path)?);
         for table in &self.weights {
             for entry in table {
                 f.write_all(&entry.value.get().to_le_bytes())?;
             }
         }
-        Ok(())
+        f.flush()
     }
 
     /// Loads weight values previously written by [`NTuples::save`] from
     /// `path`. Temporal Coherence bookkeeping starts fresh (as in
     /// [`NTuples::new`]), so the first update to each entry after loading
     /// again gets `coherence == 1`.
+    ///
+    /// Buffered (see [`BufReader`]), for the same reason as [`NTuples::save`].
     pub fn load(path: &str) -> io::Result<Self> {
-        let mut f = File::open(path)?;
+        let mut f = BufReader::new(File::open(path)?);
         let mut buf = [0u8; 4];
         let mut weights = Vec::with_capacity(TUPLE_DEFS.len());
         for def in TUPLE_DEFS {
