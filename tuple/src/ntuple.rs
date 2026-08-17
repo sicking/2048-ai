@@ -3,31 +3,34 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Number of board positions in each tuple.
-const TUPLE_LEN: usize = 4;
-/// Number of distinct weight entries per tuple: one per possible combination
-/// of tile values (16 possible log2 values per position).
-const TABLE_SIZE: usize = 1 << (4 * TUPLE_LEN); // 16^4 = 65536
-
 /// The board positions (see [`Board`] layout) making up each tuple: the 4
-/// rows and 4 columns of the board.
-pub const TUPLE_DEFS: &[[usize; TUPLE_LEN]] = &[
-    [0, 1, 2, 3],
-    [4, 5, 6, 7],
-    [8, 9, 10, 11],
-    [12, 13, 14, 15],
-    [0, 4, 8, 12],
-    [1, 5, 9, 13],
-    [2, 6, 10, 14],
-    [3, 7, 11, 15],
+/// rows and 4 columns of the board. Tuples may have different lengths; each
+/// tuple's weight table size is derived from its own length (see
+/// [`table_size`]).
+pub const TUPLE_DEFS: &[&[usize]] = &[
+    &[0, 1, 2, 3],
+    &[4, 5, 6, 7],
+    &[8, 9, 10, 11],
+    &[12, 13, 14, 15],
+    &[0, 4, 8, 12],
+    &[1, 5, 9, 13],
+    &[2, 6, 10, 14],
+    &[3, 7, 11, 15],
 ];
+
+/// Number of distinct weight-table entries for a tuple of the given length:
+/// one per possible combination of tile values (16 possible log2 values per
+/// position).
+fn table_size(def: &[usize]) -> usize {
+    1 << (4 * def.len())
+}
 
 /// Computes the weight-table index for one tuple on a given board, by
 /// packing that tuple's tile values (4 bits each) into a single integer.
-fn tuple_index(board: Board, positions: &[usize; TUPLE_LEN]) -> usize {
-    positions
-        .iter()
-        .fold(0usize, |idx, &p| (idx << 4) | board.get_tile(p as i32) as usize)
+fn tuple_index(board: Board, positions: &[usize]) -> usize {
+    positions.iter().fold(0usize, |idx, &p| {
+        (idx << 4) | board.get_tile(p as i32) as usize
+    })
 }
 
 /// An `f32` stored atomically, with relaxed (unsynchronized) loads/stores —
@@ -84,7 +87,7 @@ impl NTuples {
         NTuples {
             weights: TUPLE_DEFS
                 .iter()
-                .map(|_| (0..TABLE_SIZE).map(|_| Entry::default()).collect())
+                .map(|def| (0..table_size(def)).map(|_| Entry::default()).collect())
                 .collect(),
         }
     }
@@ -154,8 +157,8 @@ impl NTuples {
         let mut f = File::open(path)?;
         let mut buf = [0u8; 4];
         let mut weights = Vec::with_capacity(TUPLE_DEFS.len());
-        for _ in TUPLE_DEFS {
-            let table: Vec<Entry> = (0..TABLE_SIZE).map(|_| Entry::default()).collect();
+        for def in TUPLE_DEFS {
+            let table: Vec<Entry> = (0..table_size(def)).map(|_| Entry::default()).collect();
             for entry in &table {
                 f.read_exact(&mut buf)?;
                 entry.value.set(f32::from_le_bytes(buf));
@@ -223,7 +226,10 @@ mod tests {
         net.save(path).unwrap();
 
         let loaded = NTuples::load(path).unwrap();
-        assert_eq!(net.value(Board(0x1234_5678_9abc_def0)), loaded.value(Board(0x1234_5678_9abc_def0)));
+        assert_eq!(
+            net.value(Board(0x1234_5678_9abc_def0)),
+            loaded.value(Board(0x1234_5678_9abc_def0))
+        );
 
         std::fs::remove_file(path).unwrap();
     }
