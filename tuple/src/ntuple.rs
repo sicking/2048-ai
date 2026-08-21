@@ -34,6 +34,32 @@ fn tuple_index(board: Board, positions: &[usize]) -> usize {
     })
 }
 
+/// Number of tuples in [`TUPLE_DEFS`], and thus the fixed length of an
+/// [`BoardEntries`].
+const NUM_TUPLES: usize = TUPLE_DEFS.len();
+
+/// The weight-table index each tuple in [`TUPLE_DEFS`] activates for one
+/// (normalized) board — `entries[tuple]` is the table index for tuple
+/// number `tuple`. Returned by [`NTuples::active_entries`]; consumed by
+/// [`NTuples::update_entries`] and `train.rs`'s TD(lambda) trace replay
+/// (`Trace`), which keeps a short history of these to spread credit back
+/// across recently-visited afterstates. A newtype (rather than a bare
+/// `[usize; NUM_TUPLES]`/`Vec<usize>`) so it's unambiguous, wherever it's
+/// passed around, that these are per-tuple weight-table indices and not
+/// some other array of `usize` — and, being a fixed-size array under the
+/// hood, avoids a heap allocation per board (unlike the `Vec<usize>` this
+/// used to be).
+#[derive(Clone)]
+pub struct BoardEntries([usize; NUM_TUPLES]);
+
+impl std::ops::Deref for BoardEntries {
+    type Target = [usize; NUM_TUPLES];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// An `f32` stored atomically, with relaxed (unsynchronized) loads/stores —
 /// used so `NTuples`'s weight tables can be shared and updated concurrently
 /// across threads without locks. `Relaxed` is fine here: training doesn't
@@ -99,9 +125,9 @@ impl NTuples {
     /// TD(lambda)/TC(lambda) learning, which needs to record a state's
     /// active entries now and re-apply updates to them again on later steps
     /// without re-normalizing the board each time.
-    pub fn active_entries(board: Board) -> Vec<usize> {
+    pub fn active_entries(board: Board) -> BoardEntries {
         let board = board.normalize();
-        TUPLE_DEFS.iter().map(|def| tuple_index(board, def)).collect()
+        BoardEntries(std::array::from_fn(|tuple| tuple_index(board, TUPLE_DEFS[tuple])))
     }
 
     /// Returns the network's estimated value for `board`: the sum of each
@@ -141,7 +167,7 @@ impl NTuples {
     /// stale `e`/`a` pair, or have one thread's write overwrite another's.
     /// That's an accepted source of noise for lock-free parallel training,
     /// not a correctness bug to fix here.
-    pub fn update_entries(&self, entries: &[usize], delta: f32) {
+    pub fn update_entries(&self, entries: &BoardEntries, delta: f32) {
         for (tuple, &index) in entries.iter().enumerate() {
             let entry = &self.weights[tuple][index];
             let e = entry.e.get() + delta;

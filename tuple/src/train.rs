@@ -1,6 +1,6 @@
 use auto2048::board::Board;
 use auto2048::board::TILE_STRINGS;
-use auto2048::ntuple::NTuples;
+use auto2048::ntuple::{BoardEntries, NTuples};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -214,7 +214,7 @@ struct Trace {
     h: usize,
     /// This episode's last (at most `h+1`) visited afterstates' active
     /// entries, oldest first.
-    window: std::collections::VecDeque<Vec<usize>>,
+    window: std::collections::VecDeque<BoardEntries>,
 }
 
 impl Trace {
