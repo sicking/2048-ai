@@ -201,14 +201,6 @@ fn trace_horizon(lambda: f32) -> usize {
 /// different buffered states (e.g. an unchanged empty row, common early in
 /// a game), it receives credit from each occurrence separately, rather than
 /// the newer visit replacing the older one's.
-///
-/// TODO: investigate replacing traces (Singh & Sutton 1996) if accumulating
-/// traces cause problems in practice — e.g. common, low-information
-/// patterns (an empty row) dominating updates because they recur often
-/// within a single window, rather than each recurring visit's credit being
-/// capped at what one fresh visit would give. Would need a `(tuple, index)
-/// -> trace value` map instead of this window, since replacing requires
-/// recognizing when a revisited state shares an earlier one's entries.
 struct Trace {
     lambda: f32,
     h: usize,
