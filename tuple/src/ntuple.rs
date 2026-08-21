@@ -93,30 +93,47 @@ impl NTuples {
         }
     }
 
-    /// Returns the network's estimated value for `board`: the sum of each
-    /// tuple's weight for its active entry on this board. `board` is
-    /// normalized first (see [`Board::normalize`]) so that boards equivalent
-    /// up to flips/transpose share the same weights.
-    pub fn value(&self, board: Board) -> f32 {
+    /// Returns, for each tuple in [`TUPLE_DEFS`] (in order), the weight-table
+    /// index `board` (after normalizing) activates. Used by
+    /// [`NTuples::value`]/[`NTuples::update`], and by `train.rs`'s
+    /// TD(lambda)/TC(lambda) learning, which needs to record a state's
+    /// active entries now and re-apply updates to them again on later steps
+    /// without re-normalizing the board each time.
+    pub fn active_entries(board: Board) -> Vec<usize> {
         let board = board.normalize();
-        TUPLE_DEFS
+        TUPLE_DEFS.iter().map(|def| tuple_index(board, def)).collect()
+    }
+
+    /// Returns the network's estimated value for `board`: the sum of each
+    /// tuple's weight for its active entry on this board (see
+    /// [`NTuples::active_entries`]).
+    pub fn value(&self, board: Board) -> f32 {
+        Self::active_entries(board)
             .iter()
-            .zip(&self.weights)
-            .map(|(def, table)| table[tuple_index(board, def)].value.get())
+            .enumerate()
+            .map(|(tuple, &index)| self.weights[tuple][index].value.get())
             .sum()
     }
 
-    /// Adds `delta` to each tuple's active weight entry for `board` (after
-    /// normalizing it, as in [`NTuples::value`]), using Temporal Coherence
-    /// learning (Thill, Bagheri, Koch & Konen 2014): each entry tracks the
-    /// running sum of deltas ever applied to it (`e`) and the running sum of
-    /// their absolute values (`a`), and the actual step applied is `delta`
-    /// scaled by `coherence = |e| / a`. Updates that consistently push the
-    /// same direction keep `coherence` near 1 (a full step, as in plain
-    /// TD(0)); updates that keep flipping sign shrink `coherence` toward 0,
-    /// damping the step. An entry's first-ever update always gets
-    /// `coherence == 1` (`e == delta`, `a == |delta|`), so this is a pure
-    /// generalization of the plain fixed-rate update.
+    /// Adds `delta` to each of `entries`' weight-table entries (`entries` as
+    /// returned by [`NTuples::active_entries`] — `entries[tuple]` is the
+    /// table index for tuple number `tuple`), using Temporal Coherence
+    /// learning (Thill, Bagheri, Koch & Konen 2014) on each individually:
+    /// every entry tracks the running sum of deltas ever applied to it
+    /// (`e`) and the running sum of their absolute values (`a`), and the
+    /// actual step applied is `delta` scaled by `coherence = |e| / a`.
+    /// Updates that consistently push the same direction keep `coherence`
+    /// near 1 (a full step, as in plain TD(0)); updates that keep flipping
+    /// sign shrink `coherence` toward 0, damping the step. An entry's
+    /// first-ever update always gets `coherence == 1` (`e == delta`, `a ==
+    /// |delta|`), so this is a pure generalization of the plain fixed-rate
+    /// update.
+    ///
+    /// The low-level primitive both [`NTuples::update`] and `train.rs`'s
+    /// TD(lambda) trace replay build on — `update()` applies one evenly
+    /// split delta across a single board's entries; the trace replay calls
+    /// this once per recently-visited afterstate, each with a different,
+    /// already lambda-weighted delta.
     ///
     /// Each entry's fields are read and written independently (see
     /// [`AtomicF32`]), so concurrent calls from multiple threads updating
@@ -124,10 +141,9 @@ impl NTuples {
     /// stale `e`/`a` pair, or have one thread's write overwrite another's.
     /// That's an accepted source of noise for lock-free parallel training,
     /// not a correctness bug to fix here.
-    pub fn update(&self, board: Board, delta: f32) {
-        let board = board.normalize();
-        for (def, table) in TUPLE_DEFS.iter().zip(&self.weights) {
-            let entry = &table[tuple_index(board, def)];
+    pub fn update_entries(&self, entries: &[usize], delta: f32) {
+        for (tuple, &index) in entries.iter().enumerate() {
+            let entry = &self.weights[tuple][index];
             let e = entry.e.get() + delta;
             let a = entry.a.get() + delta.abs();
             let coherence = if a > 0.0 { (e / a).abs() } else { 1.0 };
@@ -135,6 +151,18 @@ impl NTuples {
             entry.e.set(e);
             entry.a.set(a);
         }
+    }
+
+    /// Adds `delta` to `board`'s active entries (see
+    /// [`NTuples::active_entries`]), split evenly across all of them so the
+    /// total movement of `value(board)` is `delta` (not `delta` times the
+    /// tuple count) regardless of how many tuples the network has —
+    /// Jaśkowski (2017)'s normalization for combining Temporal Coherence
+    /// learning with multiple tuples (see [`NTuples::update_entries`]).
+    pub fn update(&self, board: Board, delta: f32) {
+        let entries = Self::active_entries(board);
+        let per_tuple = delta / entries.len() as f32;
+        self.update_entries(&entries, per_tuple);
     }
 
     /// Writes all weight values to `path` as raw little-endian `f32` bytes,
@@ -189,7 +217,7 @@ mod tests {
         assert_eq!(net.value(board), 0.0);
 
         net.update(board, 1.5);
-        assert_eq!(net.value(board), TUPLE_DEFS.len() as f32 * 1.5);
+        assert_eq!(net.value(board), 1.5);
 
         // A different board with disjoint tuple values doesn't share weights.
         let other = Board(0);
@@ -209,7 +237,7 @@ mod tests {
         let consistent = NTuples::new();
         consistent.update(board, 1.0);
         consistent.update(board, 1.0);
-        assert_eq!(consistent.value(board), TUPLE_DEFS.len() as f32 * 2.0);
+        assert_eq!(consistent.value(board), 2.0);
 
         // Two opposite-sign, equal-magnitude updates: the second update's
         // `e` exactly cancels to 0, so its coherence is 0 and it's fully
@@ -218,7 +246,7 @@ mod tests {
         let oscillating = NTuples::new();
         oscillating.update(board, 1.0);
         oscillating.update(board, -1.0);
-        assert_eq!(oscillating.value(board), TUPLE_DEFS.len() as f32 * 1.0);
+        assert_eq!(oscillating.value(board), 1.0);
     }
 
     /// Checks that `save()` followed by `load()` reproduces the same values.

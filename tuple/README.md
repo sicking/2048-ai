@@ -1,7 +1,7 @@
 # auto2048
 
-A Rust implementation of 2048 with an n-tuple network AI trained via TD(0)
-self-play.
+A Rust implementation of 2048 with an n-tuple network AI trained via
+TD(λ) self-play.
 
 ## Overview
 
@@ -17,8 +17,10 @@ The project has three parts:
   `Board::random_start()`, a fresh empty board with the game's usual two
   starting tiles spawned.
 - **`src/ntuple.rs`** — `NTuples`, a linear n-tuple network value function
-  over 8 tuples (the board's 4 rows and 4 columns), used to estimate how good
-  a board position is. Trained with **Temporal Coherence (TC) learning**
+  over 8 tuples — a mix of L-shaped and rectangular hexominoes plus 2x2
+  squares (rather than plain rows/columns), so each tuple captures 2D
+  adjacency instead of just a single straight line — used to estimate how
+  good a board position is. Trained with **Temporal Coherence (TC) learning**
   (Thill, Bagheri, Koch & Konen 2014): each weight tracks its own history of
   applied updates and adapts its effective learning rate accordingly, rather
   than every weight sharing one fixed rate. Every weight is stored as an
@@ -30,20 +32,38 @@ The project has three parts:
 
 The AI learns by self-play: it trains an `NTuples` value function over
 **afterstates** (the board right after a slide, before the random tile
-spawns, and normalized via `Board::normalize()`) using the TD(0) update
+spawns, and normalized via `Board::normalize()`), picking moves greedily by
+`reward + V(afterstate)`. Each move's TD-error,
 
 ```
-V(afterstate) += coherence * alpha * (reward' + V(next_afterstate) - V(afterstate))
+delta = reward' + V(next_afterstate) - V(afterstate)
 ```
 
-picking moves greedily by `reward + V(afterstate)`. `coherence` is a
-per-weight value in `[0, 1]` computed by `NTuples::update()`: it stays near 1
-when a weight's updates have been consistently pointing the same direction,
-and shrinks toward 0 when they've been oscillating, damping noisy/unreliable
-weights automatically. Because TC only ever shrinks the effective step size
-relative to plain TD, `alpha` here is intentionally set higher (`0.1`) than a
-plain fixed-rate TD(0) run would tolerate — TC is what keeps that larger rate
-stable. Expectimax search, richer tuple sets, and other improvements are
+is spread back across the last several afterstates (not just the one just
+visited) — **TD(λ)**: the afterstate visited `k` steps before the one that
+produced `delta` gets a share of it worth `lambda^k`, so credit for how a
+game eventually plays out can flow back through the moves leading up to it
+instead of only ever updating one step at a time. `lambda` defaults to
+`0.5` — Jaśkowski (2017)'s own tuned-best value for 2048 n-tuple networks —
+and how many steps back credit reaches (`h`) is derived from it
+automatically (`h=3` at the default: `train.rs`'s `trace_horizon()`). This
+is the simple, *accumulating*-trace version of TD(λ) (`train.rs`'s `Trace`),
+not Jaśkowski's more elaborate "delayed" formulation — if the same weight
+happens to be touched by two different recent afterstates, it gets credit
+from both rather than the more recent one replacing the older one's (a
+`TODO` in `Trace`'s doc comment tracks revisiting this as "replacing"
+traces if it causes problems in practice).
+
+Each of these per-step shares is then applied via **TC(λ)**
+(`NTuples::update_entry()`): every weight tracks a `coherence` value in
+`[0, 1]`, computed from its own history of applied updates, that stays near
+1 when they've been consistently pointing the same direction and shrinks
+toward 0 when they've been oscillating, damping noisy/unreliable weights
+automatically — and, since each afterstate's share is itself split evenly
+across all `TUPLE_DEFS.len()` (8) active tuples (so the aggregate movement
+of `V(afterstate)` is calibrated regardless of tuple count), `alpha` here is
+intentionally set higher (`0.8`) than an un-normalized, un-split TD/TC run
+would use. Expectimax search, richer tuple sets, and other improvements are
 expected to build on top of this later.
 
 ### Multithreading

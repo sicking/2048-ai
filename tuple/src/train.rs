@@ -5,7 +5,20 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 const DEFAULT_EPISODES: u32 = 75_000;
-const DEFAULT_ALPHA: f32 = 0.100;
+/// Base learning rate. `×TUPLE_DEFS.len()` (currently 8) relative to a
+/// naive `0.1`, to compensate for `NTuples::update`'s per-tuple `/m`
+/// normalization (Jaśkowski 2017) — keeps the aggregate step size the same
+/// as it would be without that normalization.
+const DEFAULT_ALPHA: f32 = 0.800;
+/// TD(lambda)/TC(lambda) trace decay rate — Jaśkowski (2017)'s own
+/// tuned-best lambda for 2048 n-tuple networks. The trace horizon `h` is
+/// derived from this automatically (see `trace_horizon`), so this is the
+/// only knob that needs tuning.
+const DEFAULT_LAMBDA: f32 = 0.5;
+/// Trace contributions with weight (`lambda^k`) below this are dropped —
+/// matches Jaśkowski (2017)'s own cutoff, which is what gives `h=3` for
+/// `DEFAULT_LAMBDA`.
+const LAMBDA_CUTOFF: f32 = 0.1;
 const DEFAULT_WEIGHTS_PATH: &str = "weights.bin";
 
 /// Number of self-play episodes each worker thread runs before reporting
@@ -155,6 +168,90 @@ impl StageDifficulty {
     }
 }
 
+/// Derives the trace horizon `h` (see [`Trace`]) from `lambda`, so only
+/// `lambda` needs tuning — `h = ceil(log_lambda(LAMBDA_CUTOFF)) - 1`,
+/// clamped to >= 0. `lambda <= 0.0` gives `h = 0` (every update applies only
+/// to the current step's afterstate, i.e. plain TD(0)/TC(0) — this
+/// degenerates cleanly to that behavior).
+fn trace_horizon(lambda: f32) -> usize {
+    if lambda <= 0.0 {
+        return 0;
+    }
+    ((LAMBDA_CUTOFF.ln() / lambda.ln()).ceil() - 1.0).max(0.0) as usize
+}
+
+/// Sliding window of this episode's last `h+1` visited afterstates (each
+/// recorded as its precomputed active tuple/table entries, see
+/// [`NTuples::active_entries`]), used to spread each step's TD-error back
+/// across recent history for TD(lambda)/TC(lambda) learning instead of only
+/// updating the current step's afterstate (plain TD(0)/TC(0)). Reused
+/// across episodes (like [`StageBuffers`]/[`StageDifficulty`]) and cleared
+/// at the start of each one, rather than reallocated.
+///
+/// This is the simple, non-"delayed" formulation: every step, the whole
+/// window is replayed immediately, applying this step's TD-error (scaled by
+/// `lambda^offset`) to every still-buffered state. (Jaśkowski (2017)'s
+/// "delayed" trick instead defers/batches each state's update until it
+/// falls out of the window, touching weights once per state instead of once
+/// per step it's in the window — skipped here for simplicity.)
+///
+/// Because states are replayed independently rather than deduplicated by
+/// which weight-table entries they actually touch, this behaves like an
+/// *accumulating* eligibility trace: if the same entry is active in two
+/// different buffered states (e.g. an unchanged empty row, common early in
+/// a game), it receives credit from each occurrence separately, rather than
+/// the newer visit replacing the older one's.
+///
+/// TODO: investigate replacing traces (Singh & Sutton 1996) if accumulating
+/// traces cause problems in practice — e.g. common, low-information
+/// patterns (an empty row) dominating updates because they recur often
+/// within a single window, rather than each recurring visit's credit being
+/// capped at what one fresh visit would give. Would need a `(tuple, index)
+/// -> trace value` map instead of this window, since replacing requires
+/// recognizing when a revisited state shares an earlier one's entries.
+struct Trace {
+    lambda: f32,
+    h: usize,
+    /// This episode's last (at most `h+1`) visited afterstates' active
+    /// entries, oldest first.
+    window: std::collections::VecDeque<Vec<usize>>,
+}
+
+impl Trace {
+    fn new() -> Self {
+        Trace {
+            lambda: DEFAULT_LAMBDA,
+            h: trace_horizon(DEFAULT_LAMBDA),
+            window: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Resets for a new episode — traces don't carry over between
+    /// independent (possibly carousel-started) episodes.
+    fn clear(&mut self) {
+        self.window.clear();
+    }
+
+    /// Records this step's afterstate (see [`NTuples::active_entries`]),
+    /// evicts the oldest buffered state if the window would now exceed
+    /// `h+1` entries (so it doesn't receive this step's too-old
+    /// contribution), then applies this step's TD-error — scaled by
+    /// [`DEFAULT_ALPHA`], `lambda^offset`, and split evenly across each
+    /// state's active tuples (see [`NTuples::update`]) — to every state
+    /// still in the window.
+    fn record(&mut self, net: &NTuples, afterstate: Board, td_error: f32) {
+        self.window.push_back(NTuples::active_entries(afterstate));
+        if self.window.len() > self.h + 1 {
+            self.window.pop_front();
+        }
+        for (offset, state) in self.window.iter().rev().enumerate() {
+            let weight = self.lambda.powi(offset as i32);
+            let per_tuple = DEFAULT_ALPHA * td_error * weight / state.len() as f32;
+            net.update_entries(state, per_tuple);
+        }
+    }
+}
+
 /// Picks the legal move from `board` that maximizes `reward + value(afterstate)`.
 /// Returns `(direction, afterstate, reward, value(afterstate))`, or `None`
 /// if the board has no legal moves (game over). The returned value is
@@ -169,16 +266,18 @@ fn best_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32, f32)> {
 }
 
 /// Plays one self-play game starting from `start`, using `best_move`,
-/// applying an afterstate TD(0) update after every move: `V(afterstate) +=
-/// alpha * (reward' + V(next_afterstate) - V(afterstate))`, where
-/// `reward'`/`next_afterstate` come from the best move out of the resulting
-/// next state (or a target of 0 if that state is terminal). Returns the
-/// final (game-over) board.
+/// applying a TD(lambda)/TC(lambda) update after every move via `trace`
+/// (see [`Trace`]): each step's TD-error, `reward' + V(next_afterstate) -
+/// V(afterstate)`, is spread back across the last several afterstates
+/// (`reward'`/`next_afterstate` come from the best move out of the
+/// resulting next state, or a target of 0 if that state is terminal).
+/// Returns the final (game-over) board.
 ///
 /// Whenever a move reaches a new stage, the resulting board is recorded
 /// into `stages` (Carousel Shaping, see [`StageBuffers`]) so a later
 /// episode can start from it instead of from empty.
-fn run_episode(net: &NTuples, alpha: f32, start: Board, stages: &mut StageBuffers) -> Board {
+fn run_episode(net: &NTuples, start: Board, stages: &mut StageBuffers, trace: &mut Trace) -> Board {
+    trace.clear();
     let mut board = start;
 
     while let Some((_, afterstate, reward, afterstate_value)) = best_move(net, board) {
@@ -203,7 +302,7 @@ fn run_episode(net: &NTuples, alpha: f32, start: Board, stages: &mut StageBuffer
         };
 
         let td_error = target - afterstate_value;
-        net.update(afterstate, alpha * td_error);
+        trace.record(net, afterstate, td_error);
         board = next_board;
     }
 
@@ -253,9 +352,10 @@ struct BatchStats {
 /// have nothing recorded (see `StageBuffers::max_populated_stage`), in
 /// which case that episode starts empty instead, same as if stage 0 had
 /// been picked directly.
-fn run_worker(net: &NTuples, alpha: f32, episodes: u32, tx: &mpsc::Sender<BatchStats>) {
+fn run_worker(net: &NTuples, episodes: u32, tx: &mpsc::Sender<BatchStats>) {
     let mut stages = StageBuffers::new();
     let mut difficulty = StageDifficulty::new();
+    let mut trace = Trace::new();
     let mut stats = BatchStats::default();
 
     for _ in 0..episodes {
@@ -268,7 +368,7 @@ fn run_worker(net: &NTuples, alpha: f32, episodes: u32, tx: &mpsc::Sender<BatchS
         }
         .unwrap_or_else(Board::random_start);
 
-        let final_board = run_episode(net, alpha, start, &mut stages);
+        let final_board = run_episode(net, start, &mut stages, &mut trace);
         stats.total_episodes += 1;
 
         let start_stage = start.stage() as usize;
@@ -386,9 +486,11 @@ fn print_batch_stats(total_episodes: u64, stats: &BatchStats) {
     println!("{line}");
 }
 
-/// Trains a fresh network for (approximately) `episodes` self-play games at
-/// learning rate `alpha`, split evenly across as many worker threads as
-/// [`std::thread::available_parallelism`] reports. Every thread updates the
+/// Trains a fresh network for (approximately) `episodes` self-play games,
+/// split evenly across as many worker threads as
+/// [`std::thread::available_parallelism`] reports, using TD(lambda)/TC(lambda)
+/// (see [`Trace`], which applies [`DEFAULT_LAMBDA`]/[`DEFAULT_ALPHA`]
+/// internally). Every thread updates the
 /// same shared [`NTuples`] concurrently with no locking (see `ntuple.rs`);
 /// each reports a window of [`BatchStats`] as soon as it's done with
 /// [`BATCH_EPISODES`] episodes (of any starting stage), printed immediately
@@ -401,7 +503,7 @@ fn print_batch_stats(total_episodes: u64, stats: &BatchStats) {
 /// [`StageBuffers`] (Carousel Shaping) to give training more practice at
 /// late-game situations. Saves the weights to `weights_path` once every
 /// thread has finished.
-fn train(episodes: u32, alpha: f32, weights_path: &str) {
+fn train(episodes: u32, weights_path: &str) {
     let num_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -415,7 +517,7 @@ fn train(episodes: u32, alpha: f32, weights_path: &str) {
         .map(|_| {
             let net = Arc::clone(&net);
             let tx = tx.clone();
-            std::thread::spawn(move || run_worker(&net, alpha, episodes_per_thread, &tx))
+            std::thread::spawn(move || run_worker(&net, episodes_per_thread, &tx))
         })
         .collect();
     drop(tx); // so `rx`'s iterator ends once every worker's sender is dropped
@@ -526,7 +628,7 @@ fn stats(episodes: u32, weights_path: &str) {
 }
 
 /// Entry point. Usage:
-/// - `train [episodes] [weights_path]` — run self-play TD(0) training.
+/// - `train [episodes] [weights_path]` — run self-play TD(lambda) training.
 /// - `train watch [weights_path]` — load saved weights and watch a greedy game.
 /// - `train stats [episodes] [weights_path]` — load saved weights and play
 ///   `episodes` greedy games from empty (no learning), printing the
@@ -565,7 +667,7 @@ fn main() {
         .map(String::as_str)
         .unwrap_or(DEFAULT_WEIGHTS_PATH);
 
-    train(episodes, DEFAULT_ALPHA, weights_path);
+    train(episodes, weights_path);
 }
 
 #[cfg(test)]
@@ -656,5 +758,72 @@ mod tests {
             counts[difficulty.choose_stage(1)] += 1;
         }
         assert!(counts[1] > counts[0] * 2);
+    }
+
+    /// Checks `trace_horizon()` against Jaśkowski (2017)'s own reported
+    /// values: `lambda <= 0` needs no lookback at all, and `lambda = 0.5`
+    /// (this codebase's default) gives `h = 3`, exactly what the paper
+    /// found worked best for 2048.
+    #[test]
+    fn trace_horizon_matches_paper() {
+        assert_eq!(trace_horizon(0.0), 0);
+        assert_eq!(trace_horizon(0.5), 3);
+    }
+
+    /// Checks that `Trace` behaves as an *accumulating* trace: visiting the
+    /// same board's entries twice in a row gives them credit from both
+    /// visits, not just the more recent one.
+    #[test]
+    fn trace_accumulates_repeated_visits() {
+        let net = NTuples::new();
+        let mut trace = Trace::new(); // DEFAULT_LAMBDA = 0.5, h = 3
+        let board = Board(0x1234_5678_9abc_def0);
+
+        trace.record(&net, board, 1.0);
+        trace.record(&net, board, 1.0);
+
+        // Step 1 contributes DEFAULT_ALPHA (td_error 1.0, full weight, as
+        // its own current step). Step 2 contributes another DEFAULT_ALPHA
+        // (its own full-weight visit) *plus* DEFAULT_ALPHA * 0.5 (step 1's
+        // entries getting step 2's error too, at weight lambda^1, since
+        // they're still in the window) — total DEFAULT_ALPHA * 2.5, not
+        // just DEFAULT_ALPHA * 2.0 as a replacing trace (where the second
+        // visit would overwrite the first's credit instead of adding to it)
+        // would give.
+        assert!((net.value(board) - DEFAULT_ALPHA * 2.5).abs() < 1e-4);
+    }
+
+    /// Checks that `Trace`'s credit propagation is correctly bounded by
+    /// `h`: a board still within the window keeps receiving credit from
+    /// each subsequent step, but stops entirely once it's been evicted.
+    #[test]
+    fn trace_bounds_lookback() {
+        let net = NTuples::new();
+        let mut trace = Trace::new(); // DEFAULT_LAMBDA = 0.5, h = 3
+        // Fully-disjoint uniform boards (every position differs from every
+        // other board's), so none of them alias each other's weight-table
+        // entries and muddy the result.
+        let target = Board(0x1111_1111_1111_1111);
+        let others = [
+            Board(0x2222_2222_2222_2222),
+            Board(0x3333_3333_3333_3333),
+            Board(0x4444_4444_4444_4444),
+            Board(0x5555_5555_5555_5555), // the (h+1)'th board -- evicts target
+        ];
+
+        trace.record(&net, target, 1.0);
+        for &board in &others[..3] {
+            trace.record(&net, board, 1.0);
+        }
+        // target has received its own contribution (weight 1) plus the 3
+        // subsequent steps' (weights lambda, lambda^2, lambda^3) — it's
+        // still within the h=3 window.
+        let value_before_eviction = net.value(target);
+        assert!((value_before_eviction - DEFAULT_ALPHA * 1.875).abs() < 1e-4); // 1 + 0.5 + 0.25 + 0.125
+
+        // One more step pushes target out of the window (it's now h+1
+        // steps old); it should no longer receive any further contribution.
+        trace.record(&net, others[3], 1.0);
+        assert_eq!(net.value(target), value_before_eviction);
     }
 }
