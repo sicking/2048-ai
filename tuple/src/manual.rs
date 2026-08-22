@@ -10,7 +10,7 @@ fn main() -> Result<(), std::io::Error> {
     board.print(false);
 
     loop {
-        let new_board = match io.getch()? as char {
+        let (new_board, _) = match io.getch()? as char {
             'q' => break,
             'w' => board.slide_up(),
             's' => board.slide_down(),
