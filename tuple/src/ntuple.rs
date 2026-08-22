@@ -34,32 +34,6 @@ fn tuple_index(board: Board, positions: &[usize]) -> usize {
     })
 }
 
-/// Number of tuples in [`TUPLE_DEFS`], and thus the fixed length of an
-/// [`BoardEntries`].
-const NUM_TUPLES: usize = TUPLE_DEFS.len();
-
-/// The weight-table index each tuple in [`TUPLE_DEFS`] activates for one
-/// (normalized) board — `entries[tuple]` is the table index for tuple
-/// number `tuple`. Returned by [`NTuples::active_entries`]; consumed by
-/// [`NTuples::update_entries`] and `train.rs`'s TD(lambda) trace replay
-/// (`Trace`), which keeps a short history of these to spread credit back
-/// across recently-visited afterstates. A newtype (rather than a bare
-/// `[usize; NUM_TUPLES]`/`Vec<usize>`) so it's unambiguous, wherever it's
-/// passed around, that these are per-tuple weight-table indices and not
-/// some other array of `usize` — and, being a fixed-size array under the
-/// hood, avoids a heap allocation per board (unlike the `Vec<usize>` this
-/// used to be).
-#[derive(Clone)]
-pub struct BoardEntries([usize; NUM_TUPLES]);
-
-impl std::ops::Deref for BoardEntries {
-    type Target = [usize; NUM_TUPLES];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
 /// An `f32` stored atomically, with relaxed (unsynchronized) loads/stores —
 /// used so `NTuples`'s weight tables can be shared and updated concurrently
 /// across threads without locks. `Relaxed` is fine here: training doesn't
@@ -119,47 +93,35 @@ impl NTuples {
         }
     }
 
-    /// Returns, for each tuple in [`TUPLE_DEFS`] (in order), the weight-table
-    /// index `board` (after normalizing) activates. Used by
-    /// [`NTuples::value`]/[`NTuples::update`], and by `train.rs`'s
-    /// TD(lambda)/TC(lambda) learning, which needs to record a state's
-    /// active entries now and re-apply updates to them again on later steps
-    /// without re-normalizing the board each time.
-    pub fn active_entries(board: Board) -> BoardEntries {
-        let board = board.normalize();
-        BoardEntries(std::array::from_fn(|tuple| tuple_index(board, TUPLE_DEFS[tuple])))
-    }
-
     /// Returns the network's estimated value for `board`: the sum of each
-    /// tuple's weight for its active entry on this board (see
-    /// [`NTuples::active_entries`]).
+    /// tuple's weight for its active entry on this board. `board` is
+    /// normalized first (see [`Board::normalize`]) so that boards equivalent
+    /// up to flips/transpose share the same weights.
     pub fn value(&self, board: Board) -> f32 {
-        Self::active_entries(board)
+        let board = board.normalize();
+        TUPLE_DEFS
             .iter()
-            .enumerate()
-            .map(|(tuple, &index)| self.weights[tuple][index].value.get())
+            .zip(&self.weights)
+            .map(|(def, table)| table[tuple_index(board, def)].value.get())
             .sum()
     }
 
-    /// Adds `delta` to each of `entries`' weight-table entries (`entries` as
-    /// returned by [`NTuples::active_entries`] — `entries[tuple]` is the
-    /// table index for tuple number `tuple`), using Temporal Coherence
-    /// learning (Thill, Bagheri, Koch & Konen 2014) on each individually:
-    /// every entry tracks the running sum of deltas ever applied to it
-    /// (`e`) and the running sum of their absolute values (`a`), and the
-    /// actual step applied is `delta` scaled by `coherence = |e| / a`.
+    /// Adds `delta` to `board`'s active entries (after normalizing it, as
+    /// in [`NTuples::value`]), split evenly across all `TUPLE_DEFS.len()` of
+    /// them so the total movement of `value(board)` is `delta` (not `delta`
+    /// times the tuple count) regardless of how many tuples the network has
+    /// — Jaśkowski (2017)'s normalization for combining Temporal Coherence
+    /// learning with multiple tuples — using Temporal Coherence learning
+    /// (Thill, Bagheri, Koch & Konen 2014) on each entry individually: every
+    /// entry tracks the running sum of deltas ever applied to it (`e`) and
+    /// the running sum of their absolute values (`a`), and the actual step
+    /// applied is its share of `delta` scaled by `coherence = |e| / a`.
     /// Updates that consistently push the same direction keep `coherence`
     /// near 1 (a full step, as in plain TD(0)); updates that keep flipping
     /// sign shrink `coherence` toward 0, damping the step. An entry's
-    /// first-ever update always gets `coherence == 1` (`e == delta`, `a ==
-    /// |delta|`), so this is a pure generalization of the plain fixed-rate
+    /// first-ever update always gets `coherence == 1` (`e == share`, `a ==
+    /// |share|`), so this is a pure generalization of the plain fixed-rate
     /// update.
-    ///
-    /// The low-level primitive both [`NTuples::update`] and `train.rs`'s
-    /// TD(lambda) trace replay build on — `update()` applies one evenly
-    /// split delta across a single board's entries; the trace replay calls
-    /// this once per recently-visited afterstate, each with a different,
-    /// already lambda-weighted delta.
     ///
     /// Each entry's fields are read and written independently (see
     /// [`AtomicF32`]), so concurrent calls from multiple threads updating
@@ -167,28 +129,18 @@ impl NTuples {
     /// stale `e`/`a` pair, or have one thread's write overwrite another's.
     /// That's an accepted source of noise for lock-free parallel training,
     /// not a correctness bug to fix here.
-    pub fn update_entries(&self, entries: &BoardEntries, delta: f32) {
-        for (tuple, &index) in entries.iter().enumerate() {
-            let entry = &self.weights[tuple][index];
-            let e = entry.e.get() + delta;
-            let a = entry.a.get() + delta.abs();
+    pub fn update(&self, board: Board, delta: f32) {
+        let board = board.normalize();
+        let per_tuple = delta / TUPLE_DEFS.len() as f32;
+        for (def, table) in TUPLE_DEFS.iter().zip(&self.weights) {
+            let entry = &table[tuple_index(board, def)];
+            let e = entry.e.get() + per_tuple;
+            let a = entry.a.get() + per_tuple.abs();
             let coherence = if a > 0.0 { (e / a).abs() } else { 1.0 };
-            entry.value.set(entry.value.get() + coherence * delta);
+            entry.value.set(entry.value.get() + coherence * per_tuple);
             entry.e.set(e);
             entry.a.set(a);
         }
-    }
-
-    /// Adds `delta` to `board`'s active entries (see
-    /// [`NTuples::active_entries`]), split evenly across all of them so the
-    /// total movement of `value(board)` is `delta` (not `delta` times the
-    /// tuple count) regardless of how many tuples the network has —
-    /// Jaśkowski (2017)'s normalization for combining Temporal Coherence
-    /// learning with multiple tuples (see [`NTuples::update_entries`]).
-    pub fn update(&self, board: Board, delta: f32) {
-        let entries = Self::active_entries(board);
-        let per_tuple = delta / entries.len() as f32;
-        self.update_entries(&entries, per_tuple);
     }
 
     /// Writes all weight values to `path` as raw little-endian `f32` bytes,

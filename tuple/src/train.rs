@@ -1,6 +1,6 @@
 use auto2048::board::Board;
 use auto2048::board::TILE_STRINGS;
-use auto2048::ntuple::{BoardEntries, NTuples};
+use auto2048::ntuple::NTuples;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -180,33 +180,41 @@ fn trace_horizon(lambda: f32) -> usize {
     ((LAMBDA_CUTOFF.ln() / lambda.ln()).ceil() - 1.0).max(0.0) as usize
 }
 
-/// Sliding window of this episode's last `h+1` visited afterstates (each
-/// recorded as its precomputed active tuple/table entries, see
-/// [`NTuples::active_entries`]), used to spread each step's TD-error back
-/// across recent history for TD(lambda)/TC(lambda) learning instead of only
-/// updating the current step's afterstate (plain TD(0)/TC(0)). Reused
-/// across episodes (like [`StageBuffers`]/[`StageDifficulty`]) and cleared
-/// at the start of each one, rather than reallocated.
+/// Sliding window of this episode's last (at most `h+1`) pending visited
+/// afterstates, used to spread each step's TD-error back across recent
+/// history for TD(lambda)/TC(lambda) learning instead of only updating the
+/// current step's afterstate (plain TD(0)/TC(0)). Reused across episodes
+/// (like [`StageBuffers`]/[`StageDifficulty`]) and cleared at the start of
+/// each one, rather than reallocated.
 ///
-/// This is the simple, non-"delayed" formulation: every step, the whole
-/// window is replayed immediately, applying this step's TD-error (scaled by
-/// `lambda^offset`) to every still-buffered state. (Jaśkowski (2017)'s
-/// "delayed" trick instead defers/batches each state's update until it
-/// falls out of the window, touching weights once per state instead of once
-/// per step it's in the window — skipped here for simplicity.)
+/// This is Jaśkowski (2017)'s **delayed** formulation: rather than
+/// re-applying every step's TD-error to every still-buffered state
+/// immediately (`O(m*(h+1))` weight-table touches per move, `m` = tuple
+/// count), each state's update is deferred until it's `h` steps old and has
+/// accumulated (as a single combined raw TD-error, see [`Trace::flush_front`])
+/// every contribution it's entitled to, then applied via *one* Temporal
+/// Coherence update — `O(m)` weight-table touches per move, independent of
+/// `h`, since a small buffer of raw per-step TD-errors (cheap scalars)
+/// stands in for repeatedly re-touching the actual weight tables.
 ///
-/// Because states are replayed independently rather than deduplicated by
-/// which weight-table entries they actually touch, this behaves like an
-/// *accumulating* eligibility trace: if the same entry is active in two
-/// different buffered states (e.g. an unchanged empty row, common early in
-/// a game), it receives credit from each occurrence separately, rather than
-/// the newer visit replacing the older one's.
+/// This is not merely a faster reformulation of the immediate/non-delayed
+/// version for TC learning specifically: summing several raw TD-errors
+/// before applying them is exactly equivalent to applying them one at a
+/// time for *plain* TD (addition is associative), but Temporal Coherence's
+/// `coherence = |e|/a` is a nonlinear function of the running `e`/`a`
+/// history — pre-summing a window's deltas means any sign-cancellation
+/// within that window never registers in `e`/`a` at all, only the
+/// surviving net total does. So this is a genuinely different algorithm
+/// from the immediate/non-delayed version, not just a differently-scheduled
+/// version of the same one (Jaśkowski (2017) reports no statistically
+/// significant score difference between the two, for what that's worth).
 struct Trace {
     lambda: f32,
     h: usize,
-    /// This episode's last (at most `h+1`) visited afterstates' active
-    /// entries, oldest first.
-    window: std::collections::VecDeque<BoardEntries>,
+    /// This episode's last (at most `h+1`) pending afterstates, oldest
+    /// first: each one's board plus its own raw TD-error (not yet
+    /// lambda-weighted or combined with any other step's).
+    window: std::collections::VecDeque<(Board, f32)>,
 }
 
 impl Trace {
@@ -224,23 +232,42 @@ impl Trace {
         self.window.clear();
     }
 
-    /// Records this step's afterstate (see [`NTuples::active_entries`]),
-    /// evicts the oldest buffered state if the window would now exceed
-    /// `h+1` entries (so it doesn't receive this step's too-old
-    /// contribution), then applies this step's TD-error — scaled by
-    /// [`DEFAULT_ALPHA`], `lambda^offset`, and split evenly across each
-    /// state's active tuples (see [`NTuples::update`]) — to every state
-    /// still in the window.
+    /// Records this step's afterstate and raw TD-error, then flushes the
+    /// oldest pending afterstate (see [`Trace::flush_front`]) once the
+    /// window holds `h+1` entries — it's now received a contribution from
+    /// every step it's entitled to (its own, plus `h` more).
     fn record(&mut self, net: &NTuples, afterstate: Board, td_error: f32) {
-        self.window.push_back(NTuples::active_entries(afterstate));
-        if self.window.len() > self.h + 1 {
-            self.window.pop_front();
+        self.window.push_back((afterstate, td_error));
+        if self.window.len() > self.h {
+            self.flush_front(net);
         }
-        for (offset, state) in self.window.iter().rev().enumerate() {
-            let weight = self.lambda.powi(offset as i32);
-            let per_tuple = DEFAULT_ALPHA * td_error * weight / state.len() as f32;
-            net.update_entries(state, per_tuple);
+    }
+
+    /// Flushes every still-pending afterstate, in order — each with
+    /// whatever partial window it has, since no more future steps will ever
+    /// contribute to it this episode. Must be called once at the end of
+    /// every episode (the delayed analogue of Jaśkowski (2017)'s `Finally`)
+    /// so the last `h` afterstates of a game aren't silently dropped.
+    fn finish(&mut self, net: &NTuples) {
+        while !self.window.is_empty() {
+            self.flush_front(net);
         }
+    }
+
+    /// Combines every TD-error still in the window (weighted by
+    /// `lambda^offset` from the front) into the front entry's one combined
+    /// delta, applies it — scaled by [`DEFAULT_ALPHA`] and split evenly
+    /// across its tuples (see [`NTuples::update`]) — via a *single*
+    /// Temporal Coherence update, then pops it off.
+    fn flush_front(&mut self, net: &NTuples) {
+        let combined: f32 = self
+            .window
+            .iter()
+            .enumerate()
+            .map(|(offset, &(_, delta))| delta * self.lambda.powi(offset as i32))
+            .sum();
+        let (board, _) = self.window.pop_front().unwrap();
+        net.update(board, DEFAULT_ALPHA * combined);
     }
 }
 
@@ -298,6 +325,7 @@ fn run_episode(net: &NTuples, start: Board, stages: &mut StageBuffers, trace: &m
         board = next_board;
     }
 
+    trace.finish(net);
     board
 }
 
@@ -540,7 +568,7 @@ fn watch(weights_path: &str) {
     board.print(false);
 
     while let Some((_, afterstate, _, _)) = best_move(&net, board) {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
         board = afterstate.comp_move();
         board.normalize().print(true);
     }
@@ -762,34 +790,12 @@ mod tests {
         assert_eq!(trace_horizon(0.5), 3);
     }
 
-    /// Checks that `Trace` behaves as an *accumulating* trace: visiting the
-    /// same board's entries twice in a row gives them credit from both
-    /// visits, not just the more recent one.
+    /// Checks that `Trace` genuinely defers: a pending afterstate doesn't
+    /// touch the network at all until its window closes (`h+1` total
+    /// records including its own), at which point it's flushed with the
+    /// combined delta from every step it was entitled to.
     #[test]
-    fn trace_accumulates_repeated_visits() {
-        let net = NTuples::new();
-        let mut trace = Trace::new(); // DEFAULT_LAMBDA = 0.5, h = 3
-        let board = Board(0x1234_5678_9abc_def0);
-
-        trace.record(&net, board, 1.0);
-        trace.record(&net, board, 1.0);
-
-        // Step 1 contributes DEFAULT_ALPHA (td_error 1.0, full weight, as
-        // its own current step). Step 2 contributes another DEFAULT_ALPHA
-        // (its own full-weight visit) *plus* DEFAULT_ALPHA * 0.5 (step 1's
-        // entries getting step 2's error too, at weight lambda^1, since
-        // they're still in the window) — total DEFAULT_ALPHA * 2.5, not
-        // just DEFAULT_ALPHA * 2.0 as a replacing trace (where the second
-        // visit would overwrite the first's credit instead of adding to it)
-        // would give.
-        assert!((net.value(board) - DEFAULT_ALPHA * 2.5).abs() < 1e-4);
-    }
-
-    /// Checks that `Trace`'s credit propagation is correctly bounded by
-    /// `h`: a board still within the window keeps receiving credit from
-    /// each subsequent step, but stops entirely once it's been evicted.
-    #[test]
-    fn trace_bounds_lookback() {
+    fn delayed_trace_defers_until_flush() {
         let net = NTuples::new();
         let mut trace = Trace::new(); // DEFAULT_LAMBDA = 0.5, h = 3
         // Fully-disjoint uniform boards (every position differs from every
@@ -799,23 +805,48 @@ mod tests {
         let others = [
             Board(0x2222_2222_2222_2222),
             Board(0x3333_3333_3333_3333),
-            Board(0x4444_4444_4444_4444),
-            Board(0x5555_5555_5555_5555), // the (h+1)'th board -- evicts target
+            Board(0x4444_4444_4444_4444), // triggers target's flush (h+1'th record)
         ];
 
         trace.record(&net, target, 1.0);
-        for &board in &others[..3] {
+        assert_eq!(net.value(target), 0.0);
+        for &board in &others[..2] {
             trace.record(&net, board, 1.0);
+            assert_eq!(net.value(target), 0.0); // still pending
         }
-        // target has received its own contribution (weight 1) plus the 3
-        // subsequent steps' (weights lambda, lambda^2, lambda^3) — it's
-        // still within the h=3 window.
-        let value_before_eviction = net.value(target);
-        assert!((value_before_eviction - DEFAULT_ALPHA * 1.875).abs() < 1e-4); // 1 + 0.5 + 0.25 + 0.125
 
-        // One more step pushes target out of the window (it's now h+1
-        // steps old); it should no longer receive any further contribution.
-        trace.record(&net, others[3], 1.0);
-        assert_eq!(net.value(target), value_before_eviction);
+        trace.record(&net, others[2], 1.0);
+        // Flushed now, with the combined delta from all h+1=4 steps it was
+        // entitled to (weights 1, lambda, lambda^2, lambda^3): 1.875.
+        assert!((net.value(target) - DEFAULT_ALPHA * 1.875).abs() < 1e-4);
+    }
+
+    /// Checks that delayed TC(lambda) combines a window's deltas into one
+    /// before ever touching Temporal Coherence bookkeeping, unlike the
+    /// non-delayed version (see `Trace`'s doc comment): if a state's
+    /// combined delta happens to cancel out to exactly 0, its entries are
+    /// left completely untouched (`e`/`a`/`value` all stay 0), rather than
+    /// the non-delayed version's behavior of fully applying the first
+    /// delta immediately (moving the value and recording history) and only
+    /// partially damping it a step later once the offsetting delta arrives.
+    #[test]
+    fn delayed_trace_combines_before_coherence() {
+        let net = NTuples::new();
+        let mut trace = Trace::new(); // h = 3
+        let target = Board(0x1111_1111_1111_1111);
+        let filler = [
+            Board(0x2222_2222_2222_2222),
+            Board(0x3333_3333_3333_3333),
+            Board(0x4444_4444_4444_4444),
+        ];
+
+        trace.record(&net, target, 1.0); // weight 1    -> +1.0
+        trace.record(&net, filler[0], -2.0); // weight 0.5  -> -1.0, cancels target's own
+        trace.record(&net, filler[1], 0.0); // weight 0.25 -> 0
+        trace.record(&net, filler[2], 0.0); // weight 0.125-> 0, triggers target's flush
+
+        // target's combined delta is 1.0 - 1.0 + 0 + 0 = 0.0, so its one
+        // and only Temporal Coherence update is a full no-op.
+        assert_eq!(net.value(target), 0.0);
     }
 }

@@ -41,30 +41,41 @@ delta = reward' + V(next_afterstate) - V(afterstate)
 
 is spread back across the last several afterstates (not just the one just
 visited) — **TD(λ)**: the afterstate visited `k` steps before the one that
-produced `delta` gets a share of it worth `lambda^k`, so credit for how a
-game eventually plays out can flow back through the moves leading up to it
-instead of only ever updating one step at a time. `lambda` defaults to
-`0.5` — Jaśkowski (2017)'s own tuned-best value for 2048 n-tuple networks —
-and how many steps back credit reaches (`h`) is derived from it
-automatically (`h=3` at the default: `train.rs`'s `trace_horizon()`). This
-is the simple, *accumulating*-trace version of TD(λ) (`train.rs`'s `Trace`),
-not Jaśkowski's more elaborate "delayed" formulation — if the same weight
-happens to be touched by two different recent afterstates, it gets credit
-from both rather than the more recent one replacing the older one's (a
-`TODO` in `Trace`'s doc comment tracks revisiting this as "replacing"
-traces if it causes problems in practice).
+produced `delta` is entitled to a share of it worth `lambda^k`, so credit
+for how a game eventually plays out can flow back through the moves leading
+up to it instead of only ever updating one step at a time. `lambda`
+defaults to `0.5` — Jaśkowski (2017)'s own tuned-best value for 2048
+n-tuple networks — and how many steps back credit reaches (`h`) is derived
+from it automatically (`h=3` at the default: `train.rs`'s
+`trace_horizon()`).
 
-Each of these per-step shares is then applied via **TC(λ)**
-(`NTuples::update_entry()`): every weight tracks a `coherence` value in
-`[0, 1]`, computed from its own history of applied updates, that stays near
-1 when they've been consistently pointing the same direction and shrinks
-toward 0 when they've been oscillating, damping noisy/unreliable weights
-automatically — and, since each afterstate's share is itself split evenly
-across all `TUPLE_DEFS.len()` (8) active tuples (so the aggregate movement
-of `V(afterstate)` is calibrated regardless of tuple count), `alpha` here is
-intentionally set higher (`0.8`) than an un-normalized, un-split TD/TC run
-would use. Expectimax search, richer tuple sets, and other improvements are
-expected to build on top of this later.
+`train.rs`'s `Trace` implements this via Jaśkowski (2017)'s **delayed**
+formulation: rather than re-applying every step's `delta` to every
+still-pending afterstate immediately, each afterstate's update is deferred
+until it's `h` steps old, at which point every `delta` it was entitled to
+(its own, plus the `h` that followed) is combined into a single value and
+applied via *one* Temporal Coherence update (`NTuples::update()`) — not one
+update per original step. This keeps the number of weight-table
+touches per move proportional to the tuple count alone, independent of
+`h`, since only a small buffer of raw per-step deltas (cheap scalars) is
+kept around in the meantime. It also means delayed TC(λ) isn't just a
+faster reformulation of applying each step immediately: Temporal
+Coherence's `coherence = |e|/a` is a nonlinear function of the running
+history, so combining several deltas (which may partially cancel) before
+ever computing `coherence` is a genuinely different computation than
+applying each one as it arrives — not merely the same one computed lazily.
+
+Each combined delta is applied via **TC(λ)**: every weight tracks a
+`coherence` value in `[0, 1]`, computed from its own history of applied
+updates, that stays near 1 when they've been consistently pointing the same
+direction and shrinks toward 0 when they've been oscillating, damping
+noisy/unreliable weights automatically — and, since each afterstate's share
+is itself split evenly across all `TUPLE_DEFS.len()` (8) active tuples (so
+the aggregate movement of `V(afterstate)` is calibrated regardless of tuple
+count), `alpha` here is intentionally set higher (`0.8`) than an
+un-normalized, un-split TD/TC run would use. Expectimax search, richer
+tuple sets, and other improvements are expected to build on top of this
+later.
 
 ### Multithreading
 
