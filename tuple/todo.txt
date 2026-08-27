@@ -3,5 +3,5 @@
 * expectimax during training
 * different tuple sets for different stages
 * Perf improvements
-    Make slides return the increased score, rather than call game_score
-    Remove slide tables and calculate by hand instead
+    * DONE Make slides return the increased score, rather than call game_score
+    * SLOWER Remove slide tables and calculate by hand instead
