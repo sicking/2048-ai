@@ -25,6 +25,30 @@ const DEFAULT_WEIGHTS_PATH: &str = "weights.bin";
 /// its batch's stats back to the main thread.
 const BATCH_EPISODES: u32 = 5000;
 
+/// How many player moves ahead `watch`/`stats` search (see
+/// [`expectimax_move`]). 1 is exactly the greedy `reward + V(afterstate)`
+/// policy that training itself uses (see [`best_move`]); each extra ply
+/// expands every possible tile spawn and every reply to it, costing
+/// roughly `2 * empties * legal_moves` (~40x at 6 empties) more than the
+/// ply before it.
+const SEARCH_DEPTH: usize = 3;
+
+/// Chance-node branches whose cumulative probability of ever being reached
+/// falls below this are not searched — the network's own estimate is used
+/// for them instead (see [`expectimax_comp_move`]). Which branches this
+/// actually prunes depends on [`SEARCH_DEPTH`]: at depth 3, the deepest
+/// chance node is reached with probability `0.9/empties` (a "2" spawn) or
+/// `0.1/empties` (a "4" spawn), so `0.01` trims only the "4"-spawn
+/// subtrees of early-game boards (11+ empties). Raising it to ~0.03 trims
+/// every "4"-spawn subtree — roughly halving the search, at the cost of
+/// resolving branches carrying 10% of the probability mass — and it
+/// matters far more if `SEARCH_DEPTH` is raised past 3, where the tree
+/// grows another ~40x per ply.
+const PROB_CUTOFF: f32 = 0.01;
+
+/// A [`SEARCH_DEPTH`] of 0 has no meaning (there'd be no move to pick).
+const _: () = assert!(SEARCH_DEPTH >= 1);
+
 /// Minimum tile value to report reach-rates for.
 const MIN_MILESTONE: usize = 11;
 
@@ -282,6 +306,99 @@ fn best_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32, f32)> {
         .legal_moves()
         .map(|(dir, after, reward)| (dir, after, reward, net.value(after)))
         .max_by(|a, b| (a.2 as f32 + a.3).partial_cmp(&(b.2 as f32 + b.3)).unwrap())
+}
+
+/// Picks the legal move from `board` that maximizes `reward +
+/// value(afterstate)`, where the afterstate's value comes from searching
+/// `depth` player moves ahead rather than from the network alone.
+/// Returns `(direction, afterstate, reward, value(afterstate))`, or `None`
+/// if the board has no legal moves (game over) — the same tuple as
+/// [`best_move`], with the last field meaning the same thing (the
+/// afterstate's value on its own, *not* combined with `reward`), so the
+/// two are drop-in interchangeable.
+///
+/// This is an exact generalization of [`best_move`]: at `depth == 1` the
+/// value of an afterstate is just `net.value(afterstate)`, so both
+/// functions compute the identical tuple over the identical
+/// `legal_moves()` order with the identical `max_by`. `prob` is the
+/// probability of the search ever reaching `board` at all, threaded down
+/// for [`PROB_CUTOFF`] — the player's choice is deterministic, so it
+/// passes through unchanged here, and is only divided up among the
+/// possible tile spawns in [`expectimax_comp_move`].
+///
+/// This is the "max" half of the expectimax tree; the game's reply is
+/// [`expectimax_comp_move`], and the two recurse into each other until
+/// `depth` runs out.
+fn expectimax_player_move(
+    net: &NTuples,
+    board: Board,
+    depth: usize,
+    prob: f32,
+) -> Option<(i32, Board, i32, f32)> {
+    board
+        .legal_moves()
+        .map(|(dir, after, reward)| {
+            (
+                dir,
+                after,
+                reward,
+                expectimax_comp_move(net, after, depth - 1, prob),
+            )
+        })
+        .max_by(|a, b| (a.2 as f32 + a.3).partial_cmp(&(b.2 as f32 + b.3)).unwrap())
+}
+
+/// The expected value of the afterstate `board` (the random tile hasn't
+/// spawned yet) over every possible spawn: each empty cell equally likely,
+/// holding a "2" with probability 0.9 and a "4" with 0.1 (matching
+/// [`Board::comp_move`]), with each resulting position valued by the
+/// player's best reply ([`expectimax_player_move`]) — or 0.0 if that
+/// position is terminal, the same target `run_episode` uses for a
+/// terminal next state.
+///
+/// Stops and falls back to the network's own estimate of the afterstate
+/// once `depth` runs out or `prob` drops below [`PROB_CUTOFF`].
+///
+/// This is the "chance"/expectation half of the expectimax tree — the
+/// game's move, hence the name, mirroring [`Board::comp_move`], which is
+/// what actually plays it during a real game.
+fn expectimax_comp_move(net: &NTuples, board: Board, depth: usize, prob: f32) -> f32 {
+    if depth == 0 || prob < PROB_CUTOFF {
+        return net.value(board);
+    }
+
+    // A legal move always leaves at least one cell free, so a real
+    // afterstate always has somewhere to spawn (the same invariant
+    // `Board::comp_move` debug-asserts).
+    let empties = board.empty();
+    debug_assert!(empties > 0);
+    let n = empties as f32;
+
+    // What a position is worth to the player: the reward of their best
+    // move plus what the afterstate it leads to is worth, which is how
+    // `expectimax_player_move` splits its return value (as `best_move` does).
+    fn position_value(best: Option<(i32, Board, i32, f32)>) -> f32 {
+        best.map_or(0.0, |(_, _, reward, value)| reward as f32 + value)
+    }
+
+    let mut sum = 0.0;
+    for tile in 0..16 {
+        if board.get_tile(tile) == 0 {
+            let two = expectimax_player_move(net, board.set_tile(tile, 1), depth, prob * 0.9 / n);
+            let four = expectimax_player_move(net, board.set_tile(tile, 2), depth, prob * 0.1 / n);
+            sum += 0.9 * position_value(two) + 0.1 * position_value(four);
+        }
+    }
+    sum / n
+}
+
+/// Picks a move by expectimax search at the configured [`SEARCH_DEPTH`],
+/// from a position certain to be reached (`prob = 1.0`). Used by `watch`
+/// and `stats`; training stays on the greedy [`best_move`], whose
+/// `net.value(afterstate)` is what its TD(lambda) update bootstraps from
+/// (see [`run_episode`]).
+fn expectimax_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32, f32)> {
+    expectimax_player_move(net, board, SEARCH_DEPTH, 1.0)
 }
 
 /// Plays one self-play game starting from `start`, using `best_move`,
@@ -558,16 +675,19 @@ fn train(episodes: u32, weights_path: &str) {
     println!("saved weights to {weights_path}");
 }
 
-/// Loads a saved network from `weights_path` and plays one game greedily
-/// (via `best_move`), animating each move to the terminal like `manual.rs`.
+/// Loads a saved network from `weights_path` and plays one game by
+/// [`SEARCH_DEPTH`]-ply expectimax search (via [`expectimax_move`]),
+/// animating each move to the terminal like `manual.rs`.
 fn watch(weights_path: &str) {
     let net = NTuples::load(weights_path)
         .unwrap_or_else(|e| panic!("failed to load weights from {weights_path}: {e}"));
 
+    println!("searching {SEARCH_DEPTH} moves ahead");
+
     let mut board = Board::random_start();
     board.print(false);
 
-    while let Some((_, afterstate, _, _)) = best_move(&net, board) {
+    while let Some((_, afterstate, _, _)) = expectimax_move(&net, board) {
         std::thread::sleep(Duration::from_millis(25));
         board = afterstate.comp_move();
         board.normalize().print(true);
@@ -576,13 +696,14 @@ fn watch(weights_path: &str) {
     println!("Game over. Score: {}", board.game_score());
 }
 
-/// Plays one game purely greedily via `best_move` (`net` is never updated —
-/// no learning happens), starting from a fresh empty board. Returns the
-/// final (game-over) board, from which callers can read off this episode's
-/// score (`final.game_score()`) and highest tile reached (`final.max_val()`).
+/// Plays one game by [`SEARCH_DEPTH`]-ply expectimax search via
+/// [`expectimax_move`] (`net` is never updated — no learning happens),
+/// starting from a fresh empty board. Returns the final (game-over) board,
+/// from which callers can read off this episode's score
+/// (`final.game_score()`) and highest tile reached (`final.max_val()`).
 fn play_episode(net: &NTuples) -> Board {
     let mut board = Board::random_start();
-    while let Some((_, afterstate, _, _)) = best_move(net, board) {
+    while let Some((_, afterstate, _, _)) = expectimax_move(net, board) {
         board = afterstate.comp_move();
     }
     board
@@ -591,7 +712,8 @@ fn play_episode(net: &NTuples) -> Board {
 /// Loads a saved network from `weights_path` and plays (approximately)
 /// `episodes` games from empty, split evenly across as many threads as
 /// [`std::thread::available_parallelism`] reports, *without* updating the
-/// network (pure evaluation — see [`play_episode`]), then prints the
+/// network (pure evaluation by [`SEARCH_DEPTH`]-ply expectimax search —
+/// see [`play_episode`]), then prints the
 /// aggregate stats: the same average-score/milestone-reach-rate numbers
 /// `train` prints for its from-empty episodes (see [`format_score_stats`]),
 /// but computed here from every episode, since every episode starts empty
@@ -642,17 +764,18 @@ fn stats(episodes: u32, weights_path: &str) {
 
     let total_episodes = episodes_per_thread * num_threads as u32;
     match format_score_stats(total_episodes, score_sum, &tile_reached_counts) {
-        Some(line) => println!("{total_episodes} episodes  {line}"),
+        Some(line) => println!("{total_episodes} episodes  depth {SEARCH_DEPTH}  {line}"),
         None => println!("0 episodes"),
     }
 }
 
 /// Entry point. Usage:
 /// - `train [episodes] [weights_path]` — run self-play TD(lambda) training.
-/// - `train watch [weights_path]` — load saved weights and watch a greedy game.
+/// - `train watch [weights_path]` — load saved weights and watch one
+///   expectimax-searched game.
 /// - `train stats [episodes] [weights_path]` — load saved weights and play
-///   `episodes` greedy games from empty (no learning), printing the
-///   aggregate score/milestone stats.
+///   `episodes` expectimax-searched games from empty (no learning),
+///   printing the aggregate score/milestone stats.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -848,5 +971,105 @@ mod tests {
         // target's combined delta is 1.0 - 1.0 + 0 + 0 = 0.0, so its one
         // and only Temporal Coherence update is a full no-op.
         assert_eq!(net.value(target), 0.0);
+    }
+
+    /// A network with a handful of distinct weights applied, so search
+    /// results aren't all trivially zero and ties don't dominate.
+    fn trained_net() -> NTuples {
+        let net = NTuples::new();
+        for (i, &bits) in [
+            0x0001_0020_0300_1000u64,
+            0x0001_0022_0300_1001,
+            0x1110_0222_bb0b_e0ee,
+            0x530c_50ac_53a0_03ac,
+            0x02be_10be_12b0_120e,
+        ]
+        .iter()
+        .enumerate()
+        {
+            net.update(Board(bits), (i as f32 + 1.0) * 3.0);
+        }
+        net
+    }
+
+    /// Checks that a depth-1 expectimax search is exactly the greedy
+    /// policy training uses: `expectimax_player_move` at depth 1
+    /// evaluates `reward + V(afterstate)` over the same `legal_moves()`
+    /// order with the same `max_by` as `best_move`, so both must return
+    /// the same tuple.
+    #[test]
+    fn expectimax_depth_1_matches_greedy() {
+        let net = trained_net();
+        let boards = [
+            Board(0x0001_0020_0300_1000),
+            Board(0x0001_0022_0300_1001),
+            Board(0x1110_0222_bb0b_e0ee),
+            Board(0x530c_50ac_53a0_03ac),
+            Board(0x02be_10be_12b0_120e),
+            Board(0x0000_0000_0000_1111),
+        ];
+
+        for board in boards {
+            // Every field, including the afterstate's value — the two
+            // return the same tuple, not merely the same chosen move.
+            assert_eq!(
+                best_move(&net, board),
+                expectimax_player_move(&net, board, 1, 1.0)
+            );
+        }
+    }
+
+    /// Checks that a chance node weights spawns by their real
+    /// probabilities, on a position built so the two possible spawns have
+    /// visibly different values.
+    ///
+    /// The board is every distinct tile value in ascending order with only
+    /// tile 0 empty, so no two adjacent tiles are equal anywhere. Spawning
+    /// a "2" there puts it beside the existing "2" at tile 1, leaving
+    /// exactly one merge worth 4 points; spawning a "4" instead leaves a
+    /// full board with no merge at all — game over, valued 0. With an
+    /// all-zero network the two branches are therefore worth exactly 4 and
+    /// 0, so the blend must be `0.9 * 4 + 0.1 * 0` = 3.6 (a 50/50 blend
+    /// would give 2.0).
+    #[test]
+    fn expectimax_comp_move_weights_spawn_probabilities() {
+        let net = NTuples::new(); // all-zero: values are pure reward
+        let afterstate = Board(0xfedc_ba98_7654_3210);
+        assert_eq!(afterstate.empty(), 1);
+
+        // The "2" branch: one merge worth 4, and a zero network on top.
+        let (_, _, reward, value) =
+            expectimax_player_move(&net, afterstate.set_tile(0, 1), 1, 1.0).unwrap();
+        assert_eq!((reward, value), (4, 0.0));
+        // The "4" branch: no move at all, so worth 0.
+        assert!(afterstate.set_tile(0, 2).game_over());
+
+        assert!((expectimax_comp_move(&net, afterstate, 1, 1.0) - 3.6).abs() < 1e-5);
+    }
+
+    /// Checks that `PROB_CUTOFF` really cuts the search off: a branch
+    /// reached with probability 0 falls straight back to the network's own
+    /// estimate, no matter how much depth is left.
+    #[test]
+    fn prob_cutoff_stops_search() {
+        let net = trained_net();
+        let afterstate = Board(0x0001_0020_0300_1000);
+        assert_eq!(
+            expectimax_comp_move(&net, afterstate, 3, 0.0),
+            net.value(afterstate)
+        );
+    }
+
+    /// Checks that the search reports game over rather than e.g. panicking
+    /// on an empty `max_by`, so `watch`/`play_episode`'s loops terminate.
+    #[test]
+    fn expectimax_move_is_none_at_game_over() {
+        let net = trained_net();
+        // No empty tiles and no two adjacent tiles equal (same stuck board
+        // `board.rs`'s `legal_moves_and_game_over` test uses).
+        let stuck = Board(0x1234_5678_9abc_defa);
+        assert!(stuck.game_over());
+        assert!(expectimax_player_move(&net, stuck, SEARCH_DEPTH, 1.0).is_none());
+        assert!(expectimax_move(&net, stuck).is_none());
     }
 }

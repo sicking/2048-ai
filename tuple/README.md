@@ -73,9 +73,40 @@ noisy/unreliable weights automatically — and, since each afterstate's share
 is itself split evenly across all `TUPLE_DEFS.len()` (8) active tuples (so
 the aggregate movement of `V(afterstate)` is calibrated regardless of tuple
 count), `alpha` here is intentionally set higher (`0.8`) than an
-un-normalized, un-split TD/TC run would use. Expectimax search, richer
-tuple sets, and other improvements are expected to build on top of this
-later.
+un-normalized, un-split TD/TC run would use.
+
+Training itself always picks moves this way — 1-ply greedy, with the
+network's value estimate as the only lookahead — but the two *evaluation*
+modes (`watch` and `stats`, see "Running" below) instead play by
+**expectimax search**, so a trained network can be played at its full
+strength rather than greedily. Training deliberately stays greedy: its
+TD-error bootstraps specifically from `V(afterstate)`, and searching every
+move of every self-play game would slow training by orders of magnitude.
+Richer tuple sets and other improvements are expected to build on top of
+this later.
+
+### Expectimax search
+
+2048 alternates two kinds of decision: the player picks one of up to 4
+moves (a **max** node), then the game spawns a random tile — 90% a "2",
+10% a "4", uniformly among the empty cells (a **chance** node). `watch`
+and `stats` search this tree `SEARCH_DEPTH` player-moves deep
+(`train.rs`, currently `3`), valuing a move by `reward` plus the
+probability-weighted average of every spawn that could follow it, and
+falling back to the network's own `V(afterstate)` estimate at the depth
+limit (a position with no legal moves is worth 0). `SEARCH_DEPTH = 1`
+reduces exactly to the greedy policy training uses.
+
+The tree grows by roughly `2 * empties * legal_moves` per extra ply — some
+40x at 6 empty cells. Measured on a trained network, a depth-3 game costs
+a few hundred times the CPU of a greedy one (part of that being that it
+also plays far longer games). `PROB_CUTOFF` (`train.rs`) claws some of
+that back: each node
+carries the cumulative probability of the search ever reaching it, and
+branches below the threshold are cut off and valued by the network
+directly instead of being expanded. What that prunes depends on the depth
+— see the constant's own comment in `train.rs` for the arithmetic and for
+which way to tune it.
 
 ### Multithreading
 
@@ -207,8 +238,9 @@ Three modes, selected by the first argument:
 - **Watch**: `cargo run --bin train watch [weights_path]`
   - `weights_path` — file to load previously trained weights from. Optional,
     defaults to `weights.bin`.
-  - Loads the network and plays one game greedily, animating the board to
-    the terminal like `manual` does.
+  - Loads the network and plays one game by expectimax search (see
+    "Expectimax search" above), animating the board to the terminal like
+    `manual` does. Prints the search depth it's using first.
 
   Example — watch the network trained above play:
   ```
@@ -218,22 +250,28 @@ Three modes, selected by the first argument:
 - **Stats**: `cargo run --bin train stats [episodes] [weights_path]`
   - `episodes` — number of fresh-start games to evaluate, split evenly
     across all worker threads like training does. Optional, defaults to
-    `75000`.
+    `75000` — but note that default predates expectimax search and is far
+    too many now (see "Expectimax search" above for why). As a rough
+    calibration, 200 games at depth 3 took ~25 seconds on 8 threads, so
+    the 75000 default would run for hours; pass a much smaller count
+    instead — a few hundred is usually enough for a stable average.
   - `weights_path` — file to load the network to evaluate from. Optional,
     defaults to `weights.bin`.
-  - Loads the network and plays that many games from empty, *without*
-    updating it (pure evaluation — unlike training, the weights file isn't
-    touched), then prints one summary line in the same format as training's
-    from-empty stats, e.g.:
+  - Loads the network and plays that many games from empty by expectimax
+    search, *without* updating it (pure evaluation — unlike training, the
+    weights file isn't touched), then prints one summary line in the same
+    format as training's from-empty stats, prefixed with the search depth
+    that produced it (a score only means something alongside the depth it
+    was played at), e.g.:
     ```
-    100000 episodes  Score:40802  2K: 71% 4K: 35% 8K: 3%
+    200 episodes  depth 3  Score:40802  2K: 71% 4K: 35% 8K: 3%
     ```
     Useful for getting a clean read on how well a trained network actually
     plays, without Carousel Shaping's mid-game starts diluting the numbers.
 
-  Example — evaluate `my_weights.bin` over 200,000 fresh games:
+  Example — evaluate `my_weights.bin` over 500 fresh games:
   ```
-  cargo run --bin train stats 200000 my_weights.bin
+  cargo run --bin train stats 500 my_weights.bin
   ```
 
 ## Testing

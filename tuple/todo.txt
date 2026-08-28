@@ -1,5 +1,5 @@
 * Automatic testing of different tuples
-* expectimax during running
+* DONE expectimax during running
 * expectimax during training
 * different tuple sets for different stages
 * Perf improvements
