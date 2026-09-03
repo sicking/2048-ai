@@ -4,4 +4,6 @@
 * different tuple sets for different stages
 * Perf improvements
     * DONE Make slides return the increased score, rather than call game_score
+    * DONE Merge the left/right slide tables into one entry holding both
+      results, so legal_moves() gets all 4 directions from 2 lookups
     * SLOWER Remove slide tables and calculate by hand instead

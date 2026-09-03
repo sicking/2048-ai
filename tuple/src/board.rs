@@ -160,39 +160,39 @@ impl Board {
     }
 
     /// Slides all tiles upward, merging equal adjacent tiles. Implemented
-    /// by transposing, reusing the row-based `SLIDE_LEFT_TABLE`, then
+    /// by transposing, reusing the row-based [`slide_rows`], then
     /// transposing back. Returns the resulting board and the score gained
     /// from any merges (see [`Board::game_score`]).
     pub fn slide_up(self) -> (Board, i32) {
-        let (bits, score) = apply_row_table(self.transpose().0, &SLIDE_LEFT_TABLE);
-        (Board(bits).transpose(), score)
+        let (up, _, score) = slide_rows(self.transpose());
+        (up.transpose(), score)
     }
 
     /// Slides all tiles downward, merging equal adjacent tiles. Implemented
-    /// by transposing, reusing the row-based `SLIDE_RIGHT_TABLE`, then
+    /// by transposing, reusing the row-based [`slide_rows`], then
     /// transposing back. Returns the resulting board and the score gained
     /// from any merges (see [`Board::game_score`]).
     pub fn slide_down(self) -> (Board, i32) {
-        let (bits, score) = apply_row_table(self.transpose().0, &SLIDE_RIGHT_TABLE);
-        (Board(bits).transpose(), score)
+        let (_, down, score) = slide_rows(self.transpose());
+        (down.transpose(), score)
     }
 
     /// Slides all tiles left, merging equal adjacent tiles. Each 16-bit
-    /// row is looked up directly in the precomputed `SLIDE_LEFT_TABLE`.
+    /// row is looked up directly in the precomputed [`SLIDE_TABLE`].
     /// Returns the resulting board and the score gained from any merges
     /// (see [`Board::game_score`]).
     pub fn slide_left(self) -> (Board, i32) {
-        let (bits, score) = apply_row_table(self.0, &SLIDE_LEFT_TABLE);
-        (Board(bits), score)
+        let (left, _, score) = slide_rows(self);
+        (left, score)
     }
 
     /// Slides all tiles right, merging equal adjacent tiles. Each 16-bit
-    /// row is looked up directly in the precomputed `SLIDE_RIGHT_TABLE`.
+    /// row is looked up directly in the precomputed [`SLIDE_TABLE`].
     /// Returns the resulting board and the score gained from any merges
     /// (see [`Board::game_score`]).
     pub fn slide_right(self) -> (Board, i32) {
-        let (bits, score) = apply_row_table(self.0, &SLIDE_RIGHT_TABLE);
-        (Board(bits), score)
+        let (_, right, score) = slide_rows(self);
+        (right, score)
     }
 
     /// Returns the standard 2048 score for the board: the sum, over every
@@ -251,17 +251,31 @@ impl Board {
     /// directions (see [`slide`](Self::slide) for the direction encoding)
     /// that actually change the board. `reward` is the score gained by that
     /// move (equivalent to `afterstate.game_score() - self.game_score()`,
-    /// but read directly off `slide`'s slide-table lookup instead of
-    /// rescanning the whole board before and after).
+    /// but read directly off the slide-table lookup instead of rescanning
+    /// the whole board before and after).
+    ///
+    /// All four directions come from just two [`slide_rows`] calls rather
+    /// than four [`slide`](Self::slide) calls: one lookup per row yields
+    /// that row's left *and* right slide at once (see [`SlideResult`]), so
+    /// the board itself gives left and right, and its transpose gives up
+    /// and down. That's 8 table lookups and 3 transposes for the whole
+    /// set, against 16 lookups and 4 transposes for four separate slides.
+    ///
+    /// Both horizontal moves share one score, as do both vertical ones —
+    /// a row's merge score doesn't depend on which way it slides (see
+    /// [`SlideResult::score`]).
     pub fn legal_moves(self) -> impl Iterator<Item = (i32, Board, i32)> {
-        (0..4).filter_map(move |dir| {
-            let (after, reward) = self.slide(dir);
-            if after == self {
-                None
-            } else {
-                Some((dir, after, reward))
-            }
-        })
+        let (left, right, horiz_score) = slide_rows(self);
+        let (up, down, vert_score) = slide_rows(self.transpose());
+
+        [
+            (0, left, horiz_score),
+            (1, up.transpose(), vert_score),
+            (2, right, horiz_score),
+            (3, down.transpose(), vert_score),
+        ]
+        .into_iter()
+        .filter(move |&(_, after, _)| after != self)
     }
 
     /// Returns true if the board has no legal moves left (game over).
@@ -557,6 +571,64 @@ mod tests {
         assert_eq!(reward, 8); // two merges of "2" tiles into "4" tiles: 2 * 4
     }
 
+    /// Checks that every direction `legal_moves()` reports agrees with
+    /// calling `slide()` for that direction directly, and that it reports
+    /// exactly the directions that change the board — `legal_moves()`
+    /// derives all four from two merged-table lookups rather than four
+    /// slides, so the two paths have to be kept in agreement.
+    #[test]
+    fn legal_moves_match_individual_slides() {
+        let boards = [
+            Board(0x0000_0000_0000_0001),
+            Board(0x1234_5678_9abc_defa),
+            Board(0x0000_0000_0000_1111),
+            Board(0x1111_2222_3333_4444),
+            Board(0x5550_0333_aa0a_c0cc),
+            Board(0x530c_50ac_53a0_03ac),
+            Board(0x02be_10be_12b0_120e),
+            Board(0xcbbc_0010_0600_8000),
+            Board(0),
+        ];
+
+        for board in boards {
+            let reported: Vec<_> = board.legal_moves().collect();
+            let expected: Vec<_> = (0..4)
+                .filter_map(|dir| {
+                    let (after, reward) = board.slide(dir);
+                    (after != board).then_some((dir, after, reward))
+                })
+                .collect();
+            assert_eq!(reported, expected, "board {board:?}");
+        }
+    }
+
+    /// `SLIDE_TABLE` stores one `score` shared by both directions, which is
+    /// only sound because a row's merge score doesn't depend on which way it
+    /// slides (see [`SlideResult::score`]). Since the table takes its score
+    /// from the leftward pass, checking that every row and its reverse agree
+    /// is exactly checking that the rightward score would have matched.
+    #[test]
+    fn slide_score_is_direction_independent() {
+        for n in 0..65536usize {
+            assert_eq!(
+                SLIDE_TABLE[n].score,
+                SLIDE_TABLE[reverse_row(n as u16) as usize].score,
+                "row {n:#06x}"
+            );
+        }
+    }
+
+    /// Checks `reverse_row()` really reverses the 4 nibbles of a row, and
+    /// that applying it twice is the identity.
+    #[test]
+    fn reverse_row_reverses_nibbles() {
+        assert_eq!(reverse_row(0x1234), 0x4321);
+        assert_eq!(reverse_row(0x000f), 0xf000);
+        for n in [0u16, 0x1234, 0xabcd, 0xffff, 0x0f0f] {
+            assert_eq!(reverse_row(reverse_row(n)), n);
+        }
+    }
+
     /// Checks `normalize()` on a couple of hand-picked boards: an
     /// already-canonical one (unchanged), and the same position with the
     /// highest/second-highest tiles at the opposite corners (normalizes to
@@ -651,107 +723,152 @@ mod tests {
     }
 }
 
-/// One row's slide-table entry: the resulting row after sliding/merging it,
-/// paired with the score gained from any merges within it (see
-/// [`Board::game_score`] — each merge scores the raw value of the tile it
-/// produces, e.g. merging two "4" tiles scores 8). [`apply_row_table`] looks
-/// this up 4 times (once per row) and sums the scores, so a whole board's
-/// slide result and score gained come from 4 table lookups instead of a
-/// full 16-tile rescan before and after.
+/// One row's slide-table entry: the row that results from sliding it each
+/// way, plus the score gained from any merges (see [`Board::game_score`] —
+/// each merge scores the raw value of the tile it produces, e.g. merging
+/// two "4" tiles scores 8).
+///
+/// Both directions live in one entry, so a single lookup answers "what does
+/// this row become sliding left, *and* sliding right?" — which is what lets
+/// [`Board::legal_moves`] cover all four moves in 8 lookups instead of 16.
+/// [`slide_rows`] looks this up 4 times (once per row) and sums the scores,
+/// so a whole board's slide results and score gained come from 4 table
+/// lookups instead of a full 16-tile rescan before and after.
 #[derive(Clone, Copy)]
 struct SlideResult {
-    row: u16,
+    /// The row after sliding/merging toward its low end (leftward).
+    row_left: u16,
+    /// The row after sliding/merging toward its high end (rightward).
+    row_right: u16,
+    /// Score gained by the merges — shared by both directions, because a
+    /// row's merge score doesn't depend on which way it slides. Merges only
+    /// ever happen within a maximal run of equal tiles (a merged tile never
+    /// merges again in the same pass), and a run of `k` equal tiles of value
+    /// `v` yields `k / 2` merges worth `2^(v+1)` whichever end the pass
+    /// starts from — so only *which* tiles pair up differs, never how many
+    /// or for how much. `slide_score_is_direction_independent` checks this
+    /// over all 65536 rows.
     score: i32,
 }
 
-/// Precomputed slide-right result (and score gained) for every possible
-/// 16-bit row (4 tiles).
-const SLIDE_LEFT_TABLE: [SlideResult; 65536] = compute_slide_table(false);
-/// Precomputed slide-left result (and score gained) for every possible
-/// 16-bit row (4 tiles).
-const SLIDE_RIGHT_TABLE: [SlideResult; 65536] = compute_slide_table(true);
+/// Precomputed slide result (both directions, and the score gained) for
+/// every possible 16-bit row (4 tiles).
+const SLIDE_TABLE: [SlideResult; 65536] = compute_slide_table();
 
-/// Looks up all 4 rows packed into `bits` (one per 16-bit lane) against
-/// `table`, returning the combined resulting bits (each row's result
-/// recombined into its original lane) and the total score gained across all
-/// 4 rows.
-fn apply_row_table(bits: u64, table: &[SlideResult; 65536]) -> (u64, i32) {
-    let r0 = table[((bits >> 0) & 0xffff) as usize];
-    let r1 = table[((bits >> 16) & 0xffff) as usize];
-    let r2 = table[((bits >> 32) & 0xffff) as usize];
-    let r3 = table[((bits >> 48) & 0xffff) as usize];
+/// Looks up each of `board`'s 4 rows (one per 16-bit lane) against
+/// [`SLIDE_TABLE`], returning the board slid left, the board slid right
+/// (each row's result recombined into its original lane), and the total
+/// score gained across all 4 rows — the same score for either direction
+/// (see [`SlideResult::score`]).
+///
+/// Callers wanting only one direction (e.g. [`Board::slide_left`]) just
+/// drop the other; recombining the unused board is dead code the optimizer
+/// removes, and the table lookups themselves were needed either way.
+///
+/// Note that both results slide along `board`'s *rows*. Sliding along its
+/// columns is the same operation on [`Board::transpose`]'s result, which is
+/// how [`Board::slide_up`]/[`Board::slide_down`] are built.
+fn slide_rows(board: Board) -> (Board, Board, i32) {
+    let bits = board.0;
+    let r0 = SLIDE_TABLE[((bits >> 0) & 0xffff) as usize];
+    let r1 = SLIDE_TABLE[((bits >> 16) & 0xffff) as usize];
+    let r2 = SLIDE_TABLE[((bits >> 32) & 0xffff) as usize];
+    let r3 = SLIDE_TABLE[((bits >> 48) & 0xffff) as usize];
     (
-        (r0.row as u64) << 0
-            | (r1.row as u64) << 16
-            | (r2.row as u64) << 32
-            | (r3.row as u64) << 48,
+        Board(
+            (r0.row_left as u64) << 0
+                | (r1.row_left as u64) << 16
+                | (r2.row_left as u64) << 32
+                | (r3.row_left as u64) << 48,
+        ),
+        Board(
+            (r0.row_right as u64) << 0
+                | (r1.row_right as u64) << 16
+                | (r2.row_right as u64) << 32
+                | (r3.row_right as u64) << 48,
+        ),
         r0.score + r1.score + r2.score + r3.score,
     )
 }
 
-/// Builds a lookup table mapping every possible 16-bit row (4 tiles, 4 bits
-/// each) to the row that results from sliding and merging it toward one
-/// end, and the score gained from any merges (see [`SlideResult`]).
-/// Slide-left rows are computed by reversing, sliding right, and reversing
-/// back (`reverse = true`); `reverse = false` builds the slide-right table
-/// directly. Score doesn't depend on tile order, so it's never reversed —
-/// only the resulting row is.
-const fn compute_slide_table(reverse: bool) -> [SlideResult; 65536] {
-    let mut table = [SlideResult { row: 0, score: 0 }; 65536];
+/// Reverses the order of the 4 nibbles within a 16-bit row — which turns a
+/// leftward slide into a rightward one and vice versa.
+#[rustfmt::skip]
+const fn reverse_row(row: u16) -> u16 {
+    ((row & 0xf000) >> 12) |
+    ((row & 0x0f00) >> 4) |
+    ((row & 0x00f0) << 4) |
+    ((row & 0x000f) << 12)
+}
+
+/// Slides and merges one 16-bit row (4 tiles, 4 bits each) toward its low
+/// end — i.e. leftward — returning the resulting row and the score gained
+/// from any merges. The rightward slide of a row is the mirror image of the
+/// leftward slide of its reverse, which is how [`compute_slide_table`]
+/// fills in [`SlideResult::row_right`].
+const fn slide_row_left(row: u16) -> (u16, i32) {
+    let vals = [
+        (row >> 0) & 0xf,
+        (row >> 4) & 0xf,
+        (row >> 8) & 0xf,
+        (row >> 12) & 0xf,
+    ];
+
+    let mut res = vals[0];
+    let mut score: i32 = 0;
+    let mut merge_val = vals[0];
+    let mut dest_pos = if merge_val == 0 { -4 } else { 0 };
+    let mut pos: usize = 1;
+    while pos < 4 {
+        let val = vals[pos];
+
+        if val == 0 {
+            // do nothing
+        } else if val == merge_val {
+            if (res >> dest_pos) & 0xf != 15 {
+                res += (1 as u16) << dest_pos;
+                score += 1 << (val + 1); // raw value of the merged tile
+            }
+            merge_val = 0;
+        } else {
+            dest_pos += 4;
+            merge_val = val;
+            res |= val << dest_pos;
+        }
+        pos += 1;
+    }
+
+    (res, score)
+}
+
+/// Builds the lookup table mapping every possible 16-bit row (4 tiles, 4
+/// bits each) to what that row becomes sliding either way, and the score
+/// gained from any merges (see [`SlideResult`]).
+///
+/// The leftward result comes straight from [`slide_row_left`]; the
+/// rightward one is that same slide applied to the reversed row and then
+/// reversed back. The score is taken from the leftward pass alone, since
+/// it's the same either way (see [`SlideResult::score`]).
+const fn compute_slide_table() -> [SlideResult; 65536] {
+    let mut table = [SlideResult {
+        row_left: 0,
+        row_right: 0,
+        score: 0,
+    }; 65536];
     let mut n: usize = 0;
     while n < 65536 {
-        let vals = [
-            (n >> 0) & 0xf,
-            (n >> 4) & 0xf,
-            (n >> 8) & 0xf,
-            (n >> 12) & 0xf,
-        ];
-
-        let mut res = vals[0] as u16;
-        let mut score: i32 = 0;
-        let mut merge_val = vals[0];
-        let mut dest_pos = if merge_val == 0 { -4 } else { 0 };
-        let mut pos: usize = 1;
-        while pos < 4 {
-            let val = vals[pos];
-
-            if val == 0 {
-                // do nothing
-            } else if val == merge_val {
-                if (res >> dest_pos) & 0xf != 15 {
-                    res += (1 as u16) << dest_pos;
-                    score += 1 << (val + 1); // raw value of the merged tile
-                }
-                merge_val = 0;
-            } else {
-                dest_pos += 4;
-                merge_val = val;
-                res |= (val as u16) << dest_pos;
-            }
-            pos += 1;
-        }
-
-        /// Reverses the order of the 4 nibbles within a 16-bit row.
-        #[rustfmt::skip]
-        const fn reverse_row(row: usize) -> usize {
-            ((row & 0xf000) >> 12) |
-            ((row & 0x0f00) >> 4) |
-            ((row & 0x00f0) << 4) |
-            ((row & 0x000f) << 12)
-        }
-
-        let row = if reverse {
-            reverse_row(res as usize) as u16
-        } else {
-            res
+        let row = n as u16;
+        let (row_left, score) = slide_row_left(row);
+        let row_right = reverse_row(slide_row_left(reverse_row(row)).0);
+        table[n] = SlideResult {
+            row_left,
+            row_right,
+            score,
         };
-        let index = if reverse { reverse_row(n) } else { n };
-        table[index] = SlideResult { row, score };
-
         n += 1;
     }
 
-    return table;
+    table
 }
 
 /// Mutable state for the xorshift PRNG used by [`Board::comp_move`],
