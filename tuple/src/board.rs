@@ -25,11 +25,11 @@ impl Board {
         if overwrite {
             print!("\x1b[10A");
         }
-        print!("+---+---+---+---+\n");
+        println!("+---+---+---+---+");
         for n in 0..16 {
             print!("|{:>3}", TILE_STRINGS[self.get_tile(n) as usize]);
             if (n % 4) == 3 {
-                print!("|\n+---+---+---+---+\n");
+                println!("|\n+---+---+---+---+");
             }
         }
         println!("Score: {}  ", self.game_score());
@@ -108,7 +108,7 @@ impl Board {
 
     /// Returns the log2 value stored at tile position `tile` (0..16).
     pub fn get_tile(self, tile: i32) -> i32 {
-        debug_assert!(tile >= 0 && tile < 16);
+        debug_assert!((0..16).contains(&tile));
         ((self.0 >> (tile * 4)) & 0xf) as i32
     }
 
@@ -333,9 +333,9 @@ impl Board {
             best_col = 3 - best_col;
             second_col = 3 - second_col;
         }
-        if best_row > best_col {
-            board = board.transpose();
-        } else if best_row == best_col && second_row > second_col {
+        // Transpose if the highest tile is below the main diagonal, or — when
+        // it sits exactly on the diagonal — if the second-highest tile is.
+        if best_row > best_col || (best_row == best_col && second_row > second_col) {
             board = board.transpose();
         }
         board
@@ -435,7 +435,8 @@ mod tests {
     /// board/direction pair in `sliding()` above.
     #[test]
     fn slide_scores_match_game_score_delta() {
-        let cases: &[(Board, fn(Board) -> (Board, i32))] = &[
+        type SlideFn = fn(Board) -> (Board, i32);
+        let cases: &[(Board, SlideFn)] = &[
             (Board(0x0001_0001_0002_0003), Board::slide_down),
             (Board(0x0001_0001_0002_0003), Board::slide_up),
             (Board(0x0001_0020_0300_1000), Board::slide_up),
@@ -753,7 +754,11 @@ struct SlideResult {
 
 /// Precomputed slide result (both directions, and the score gained) for
 /// every possible 16-bit row (4 tiles).
-const SLIDE_TABLE: [SlideResult; 65536] = compute_slide_table();
+///
+/// A `static` rather than a `const` so the 512 KB of table exists once in
+/// the binary; a `const` is a value that's substituted in at each use, which
+/// for an array this size risks emitting a separate copy per use site.
+static SLIDE_TABLE: [SlideResult; 65536] = compute_slide_table();
 
 /// Looks up each of `board`'s 4 rows (one per 16-bit lane) against
 /// [`SLIDE_TABLE`], returning the board slid left, the board slid right
@@ -770,19 +775,19 @@ const SLIDE_TABLE: [SlideResult; 65536] = compute_slide_table();
 /// how [`Board::slide_up`]/[`Board::slide_down`] are built.
 fn slide_rows(board: Board) -> (Board, Board, i32) {
     let bits = board.0;
-    let r0 = SLIDE_TABLE[((bits >> 0) & 0xffff) as usize];
+    let r0 = SLIDE_TABLE[(bits & 0xffff) as usize];
     let r1 = SLIDE_TABLE[((bits >> 16) & 0xffff) as usize];
     let r2 = SLIDE_TABLE[((bits >> 32) & 0xffff) as usize];
     let r3 = SLIDE_TABLE[((bits >> 48) & 0xffff) as usize];
     (
         Board(
-            (r0.row_left as u64) << 0
+            (r0.row_left as u64)
                 | (r1.row_left as u64) << 16
                 | (r2.row_left as u64) << 32
                 | (r3.row_left as u64) << 48,
         ),
         Board(
-            (r0.row_right as u64) << 0
+            (r0.row_right as u64)
                 | (r1.row_right as u64) << 16
                 | (r2.row_right as u64) << 32
                 | (r3.row_right as u64) << 48,
@@ -808,7 +813,7 @@ const fn reverse_row(row: u16) -> u16 {
 /// fills in [`SlideResult::row_right`].
 const fn slide_row_left(row: u16) -> (u16, i32) {
     let vals = [
-        (row >> 0) & 0xf,
+        row & 0xf,
         (row >> 4) & 0xf,
         (row >> 8) & 0xf,
         (row >> 12) & 0xf,
@@ -826,7 +831,7 @@ const fn slide_row_left(row: u16) -> (u16, i32) {
             // do nothing
         } else if val == merge_val {
             if (res >> dest_pos) & 0xf != 15 {
-                res += (1 as u16) << dest_pos;
+                res += 1 << dest_pos;
                 score += 1 << (val + 1); // raw value of the merged tile
             }
             merge_val = 0;

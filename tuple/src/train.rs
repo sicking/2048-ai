@@ -529,7 +529,8 @@ fn run_worker(net: &NTuples, episodes: u32, tx: &mpsc::Sender<BatchStats>) {
         }
 
         if stats.total_episodes == BATCH_EPISODES {
-            if tx.send(std::mem::take(&mut stats)).is_err() {
+            let sent = tx.send(std::mem::take(&mut stats));
+            if sent.is_err() {
                 return; // main thread stopped listening
             }
         }

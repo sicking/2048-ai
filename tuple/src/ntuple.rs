@@ -82,6 +82,13 @@ pub struct NTuples {
     weights: Vec<Vec<Entry>>,
 }
 
+impl Default for NTuples {
+    /// Same as [`NTuples::new`]: a network with all weights zeroed.
+    fn default() -> Self {
+        NTuples::new()
+    }
+}
+
 impl NTuples {
     /// Creates a new network with all weights initialized to zero.
     pub fn new() -> Self {
