@@ -1,0 +1,111 @@
+Getting to 32K boards more often
+================================
+Measured 2026-09-02 on 8 threads (16 GB machine), at commit 5aa00b0.
+
+
+CURRENT POSITION
+----------------
+weights.bin -- the default, and the newest file -- is the WEAKEST big
+network in the repo:
+
+  weights file        depth 1 (2000 games)        depth 3 (400 games)
+  ------------------  --------------------------  ----------------------------
+  weights.bin (dflt)  54k  8K 11%  16K  0%        149k  8K 82%  16K  5%
+  weights5m.bin       81k  8K 33%  16K  1%        --
+  weights100m.bin     85k  8K 36%  16K  2%        250k  8K 90%  16K 58%
+  weightstd0.bin      55k  8K 10%  16K <1%        --
+
+So the real position is 16K at 58%, not 5% -- much closer to 32K than the
+default file suggests. 0/400 puts the 32K rate under ~0.75%.
+
+
+DIAGNOSIS: the network is coverage-starved, not capacity-starved
+----------------------------------------------------------------
+Per-tuple weight-table stats for weights100m.bin:
+
+  tuple                        entries      nonzero   cover%    rms(nz)
+  hexA[0-5]                   16777216      2931335   17.472    3747.12
+  hexB[0-3,7,6]               16777216      3561891   21.231    3109.65
+  hexC[8,9,10,12,13,14]       16777216      3492592   20.817    1905.97
+  hexD[9,10,11,13,14,15]      16777216      3293515   19.631    2262.72
+  row[4-7]                       65536        39633   60.475    4308.81
+  sq[4,5,8,9]                    65536        38234   58.340    5185.83
+  sq[5,6,9,10]                   65536        39053   59.590    4803.17
+  sq[6,7,10,11]                  65536        36028   54.974    5758.93
+
+Two things fall out of that:
+
+  * After 100M episodes, ~80% of every hexomino table is STILL ZERO.
+  * The four tiny tables (262k entries, 0.4% of all weights) carry more
+    per-entry magnitude than the four 16.7M-entry hexominoes -- so over
+    half the value function lives in the features that cannot represent
+    the endgame.
+
+weights.bin's hexominoes sit at 3-7% coverage vs 17-21%, so it is simply a
+much shorter run -- not a delayed-TC(lambda) regression.
+
+
+WHAT TO DO, IN ORDER
+--------------------
+
+0. Immediate, regardless of everything below: weights.bin is what
+   `train stats` / `train watch` load by default. Switch the default (or
+   regenerate it) before tuning anything, or you will be benchmarking
+   against a network 100k score below your best.
+
+1. Measure greedy, not searched.
+   Depth 1 over 2000 games takes 1 second and ranks networks cleanly;
+   depth 3 over 400 games takes 90s and hid the fact that weights.bin was
+   the worst network (it looked fine at 149k / 8K 82%). Make depth-1 score
+   the A/B signal and reserve depth 3 for confirmation. The 32K rate itself
+   will never be an A/B signal.
+
+2. Symmetric sampling instead of normalize()  <-- biggest single lever.
+   Board::symmetries is already stubbed behind the `symmetries` feature.
+   Index each tuple at all 8 orientations and sum. Same memory, but every
+   position trains 8 entries per tuple instead of 1, so coverage and
+   per-weight sample count both grow ~8x -- attacking the 17% directly.
+   Costs ~8x lookups, which is affordable: training does 24k episodes in
+   1.7s today, so throughput is nowhere near the constraint.
+
+3. Drop the three 2x2 squares and the row[4-7] 4-tuple.
+   They saturate almost immediately (55-60% covered) and then soak up
+   signal that belongs in the hexominoes. Because NTuples::update() splits
+   delta evenly across all 8 tuples, each hexomino currently gets 1/8 of
+   every update instead of 1/4. Go to 6-8 hexominoes only:
+   8 x 16^6 x 12 bytes ~= 1.6 GB in training, fine on 16 GB.
+
+4. Resumable training + periodic checkpoints.
+   train() always starts from NTuples::new() and saves only at the very
+   end, and save() drops e/a -- so even a hypothetical resume would restart
+   every entry at coherence == 1, i.e. full-size steps into a converged
+   network. Reaching 32K means multi-hour runs; right now a crash or a bad
+   idea 3 hours in costs the whole run.
+
+5. Carousel seed diversity.
+   Boards are recorded ONLY at the instant the stage increases. Since
+   stage() only ever rises when a 2048 tile is created (merging two 2048s
+   into a 4096 leaves stage at 2), every stage-N seed board has a freshly
+   minted 2048 on it and nothing else varied. There is never a seed from a
+   *consolidated* mid-stage position -- which is exactly the 16K-endgame
+   shape that is blocking 32K. Sample boards at random points within a
+   stage too, grow the buffer for high stages, and persist the buffers
+   alongside the weights.
+
+   Aside: the comments in StageBuffers::push / max_populated_stage claim a
+   move can raise the stage by more than 1. It cannot, per the above.
+   Intermediate stages are therefore always populated, and the
+   unwrap_or_else(Board::random_start) fallback in run_worker is dead code.
+
+6. Multi-stage weight sets (the existing todo item).
+   Do this after 2+3, with weight promotion -- copy the previous stage's
+   tables when a stage first activates, so it does not start from zero.
+   At ~1.6 GB/stage that is about 4 coarse buckets in 16 GB, so bucket like
+   {<8K, 8K, 16K, 32K+} rather than one per stage() value.
+
+7. Search economics before search depth.
+   Depth 3 costs ~1000x depth 1 per game; a flat depth 5 would be another
+   ~40x on top of an already 90s/400-game run. Add a transposition table on
+   afterstates and scale depth with empty-cell count -- search deep only
+   when the board is nearly full, which is precisely the 16K -> 32K
+   endgame.
