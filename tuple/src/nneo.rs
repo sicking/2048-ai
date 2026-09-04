@@ -1,6 +1,4 @@
 use std::collections::HashMap;
-use std::str::FromStr;
-use std::time::Instant;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 struct Board(u64);
@@ -63,14 +61,6 @@ impl Board {
             count += 1;
         }
         count
-    }
-
-    fn max_val(self) -> i32 {
-        let mut max = 0;
-        for pos in 0..16 {
-            max = std::cmp::max(max, self.get_tile(pos));
-        }
-        max
     }
 
     fn get_tile(self, tile: i32) -> i32 {
@@ -389,7 +379,7 @@ enum PlayState {
     VeryHighProbDeath,
 }
 
-fn ai_play(until: i32, print: bool) -> i32 {
+fn ai_play(print: bool) -> i32 {
     let mut board = Board(0);
     let mut fours = 0;
     fours += board.comp_move();
@@ -406,10 +396,6 @@ fn ai_play(until: i32, print: bool) -> i32 {
     loop {
         if print {
             board.print(fours);
-        }
-
-        if until > 0 && board.max_val() >= until {
-            break;
         }
 
         hash.clear();
@@ -481,41 +467,6 @@ fn ai_play(until: i32, print: bool) -> i32 {
     board.game_score(fours)
 }
 
-fn play_manual() -> std::result::Result<(), std::io::Error> {
-    Board::print_spacing();
-
-    let mut board = Board(0);
-
-    let mut fours = 0;
-    fours += board.comp_move();
-    fours += board.comp_move();
-
-    let io = getch::Getch::new()?;
-
-    loop {
-        board.print(fours);
-
-        let new_board;
-        match io.getch()? as char {
-            'q' => break,
-            'w' => new_board = board.slide_up(),
-            's' => new_board = board.slide_down(),
-            'd' => new_board = board.slide_right(),
-            'a' => new_board = board.slide_left(),
-            _ => continue,
-        }
-
-        if new_board == board {
-            continue;
-        }
-
-        board = new_board;
-        fours += board.comp_move();
-    }
-
-    Ok(())
-}
-
 static mut SEED: u32 = 0x17004711;
 
 fn rng(max: i32) -> i32 {
@@ -529,45 +480,9 @@ fn rng(max: i32) -> i32 {
     (x % (max as u32)) as i32
 }
 
-fn ai_play_multi_games(n: i32) {
-    let now = Instant::now();
-    let mut tot_score = 0;
-    for _ in 0..n {
-        let score = ai_play(-1, false);
-        tot_score += score;
-    }
-
-    let elapsed = now.elapsed();
-
-    println!(
-        "Average score: {}, time: {}",
-        (tot_score as f32) / (n as f32),
-        elapsed.as_secs() as f64 + (elapsed.subsec_nanos() as f64) / 1_000_000_000f64
-    );
-}
-
-fn ai_play_until(until: i32) {
-    let now = Instant::now();
-    ai_play(until, true);
-    let elapsed = now.elapsed();
-
-    println!(
-        "Time: {}",
-        elapsed.as_secs() as f64 + (elapsed.subsec_nanos() as f64) / 1_000_000_000f64
-    );
-}
-
 fn main() {
     init_score_table();
 
-    match std::env::args().nth(1).unwrap_or("".to_string()).as_ref() {
-        "manual" => play_manual().unwrap(),
-        "until" => ai_play_until(i32::from_str(&std::env::args().nth(2).unwrap()).unwrap()),
-        _ => ai_play_multi_games(
-            std::env::args()
-                .nth(1)
-                .map(|s| i32::from_str(&s).unwrap())
-                .unwrap_or(10),
-        ),
-    }
+    ai_play(true);
+    println!("");
 }
