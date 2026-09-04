@@ -12,6 +12,10 @@ path = "src/manual.rs"
 name = "train"
 path = "src/train.rs"
 
+[[bin]]
+name = "nneo"
+path = "src/nneo.rs"
+
 [dependencies]
 getch = "0.1.1"
 fastrand = "2"
