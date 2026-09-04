@@ -1,7 +1,7 @@
+use crate::atomic_f32::AtomicF32;
 use crate::board::Board;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The board positions (see [`Board`] layout) making up each tuple: a mix of
 /// L-shaped and rectangular hexominoes plus 2x2 squares, rather than plain
@@ -34,28 +34,6 @@ fn tuple_index(board: Board, positions: &[usize]) -> usize {
     })
 }
 
-/// An `f32` stored atomically, with relaxed (unsynchronized) loads/stores —
-/// used so `NTuples`'s weight tables can be shared and updated concurrently
-/// across threads without locks. `Relaxed` is fine here: training doesn't
-/// need any ordering guarantees relative to other memory, just a
-/// well-defined (non-torn) read/write of each individual value. Concurrent
-/// updates from different threads can still race and lose or clobber each
-/// other's changes — that's an accepted tradeoff for lock-free parallel
-/// training (the "Hogwild!" approach to parallel SGD), not something this
-/// type tries to prevent.
-#[derive(Default)]
-struct AtomicF32(AtomicU32);
-
-impl AtomicF32 {
-    fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
-    }
-
-    fn set(&self, value: f32) {
-        self.0.store(value.to_bits(), Ordering::Relaxed);
-    }
-}
-
 /// One weight table entry: the learned value plus the Temporal Coherence
 /// bookkeeping for it, stored together (rather than in separate parallel
 /// arrays) so that a lookup/update touches one contiguous chunk of memory
@@ -78,6 +56,12 @@ struct Entry {
 /// are stored atomically (see [`AtomicF32`]), so an `NTuples` can be shared
 /// across threads (e.g. via `Arc<NTuples>`) and updated concurrently by all
 /// of them with no locking, for lock-free parallel training.
+///
+/// That's the "Hogwild!" approach to parallel SGD: races are accepted
+/// rather than prevented. It holds up because updates are sparse — one
+/// `update()` touches 8 entries out of tens of millions — so threads rarely
+/// collide, and a lost update is just more of the noise SGD already
+/// tolerates. See [`NTuples::update`] for what can interleave.
 pub struct NTuples {
     weights: Vec<Vec<Entry>>,
 }

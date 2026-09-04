@@ -7,6 +7,7 @@
 //! likely the previous search thought death was, so it digs deeper only
 //! when the position is actually dangerous.
 
+use auto2048::atomic_f32::AtomicF32;
 use auto2048::board::Board;
 use std::collections::HashMap;
 
@@ -96,36 +97,29 @@ const SCORE_EMPTY_WEIGHT: f32 = 270.0f32;
 
 /// Heuristic value of every possible 16-bit row (4 tiles), filled in once by
 /// [`init_score_table`] before the search starts and only read afterwards.
-static mut SCORE_TABLE: [f32; 65536] = [0f32; 65536];
-
-/// Reads `SCORE_TABLE[n]`. Rust 2024 forbids references to a `static mut`,
-/// so go through a raw pointer.
-#[inline(always)]
-unsafe fn score_at(n: usize) -> f32 {
-    unsafe { *(&raw const SCORE_TABLE).cast::<f32>().add(n) }
-}
+/// The entries are [`AtomicF32`] purely so the table can live in a `static`
+/// and still be written at startup; nothing here is multi-threaded.
+static SCORE_TABLE: [AtomicF32; 65536] = [const { AtomicF32::new(0.0) }; 65536];
 
 /// Static evaluation of a board: the sum of [`SCORE_TABLE`] over its 4 rows
 /// plus its 4 columns (the rows of its transpose), so both orientations are
 /// scored by the same row heuristic.
 fn heuristic_score(board: Board) -> f32 {
     let trans = board.transpose();
-    unsafe {
-        score_at((board.0 & 0xffff) as usize)
-            + score_at(((board.0 >> 16) & 0xffff) as usize)
-            + score_at(((board.0 >> 32) & 0xffff) as usize)
-            + score_at(((board.0 >> 48) & 0xffff) as usize)
-            + score_at((trans.0 & 0xffff) as usize)
-            + score_at(((trans.0 >> 16) & 0xffff) as usize)
-            + score_at(((trans.0 >> 32) & 0xffff) as usize)
-            + score_at(((trans.0 >> 48) & 0xffff) as usize)
-    }
+    SCORE_TABLE[(board.0 & 0xffff) as usize].get()
+        + SCORE_TABLE[((board.0 >> 16) & 0xffff) as usize].get()
+        + SCORE_TABLE[((board.0 >> 32) & 0xffff) as usize].get()
+        + SCORE_TABLE[((board.0 >> 48) & 0xffff) as usize].get()
+        + SCORE_TABLE[(trans.0 & 0xffff) as usize].get()
+        + SCORE_TABLE[((trans.0 >> 16) & 0xffff) as usize].get()
+        + SCORE_TABLE[((trans.0 >> 32) & 0xffff) as usize].get()
+        + SCORE_TABLE[((trans.0 >> 48) & 0xffff) as usize].get()
 }
 
 /// Fills in [`SCORE_TABLE`] by scoring all 65536 rows. Must be called once
 /// before any search.
 fn init_score_table() {
-    for n in 0..65536 {
+    for (n, entry) in SCORE_TABLE.iter().enumerate() {
         let vals = [n & 0xf, (n >> 4) & 0xf, (n >> 8) & 0xf, (n >> 12) & 0xf];
 
         let mut sum = 0f32;
@@ -168,9 +162,7 @@ fn init_score_table() {
             + SCORE_MERGES_WEIGHT * (merges as f32)
             - SCORE_MONOTONICITY_WEIGHT * monotonicity_left.min(monotonicity_right)
             - SCORE_SUM_WEIGHT * sum;
-        unsafe {
-            *(&raw mut SCORE_TABLE).cast::<f32>().add(n) = score;
-        }
+        entry.set(score);
     }
 }
 
