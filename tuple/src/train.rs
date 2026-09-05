@@ -308,44 +308,28 @@ fn best_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32, f32)> {
         .max_by(|a, b| (a.2 as f32 + a.3).partial_cmp(&(b.2 as f32 + b.3)).unwrap())
 }
 
-/// Picks the legal move from `board` that maximizes `reward +
-/// value(afterstate)`, where the afterstate's value comes from searching
-/// `depth` player moves ahead rather than from the network alone.
-/// Returns `(direction, afterstate, reward, value(afterstate))`, or `None`
-/// if the board has no legal moves (game over) — the same tuple as
-/// [`best_move`], with the last field meaning the same thing (the
-/// afterstate's value on its own, *not* combined with `reward`), so the
-/// two are drop-in interchangeable.
+/// What the position `board` is worth to the player: the `reward +
+/// value(afterstate)` of their best legal move, where the afterstate's
+/// value comes from searching `depth` player moves ahead rather than from
+/// the network alone. A board with no legal moves left (game over) is
+/// worth 0.0 — the same target `run_episode` uses for a terminal next
+/// state.
 ///
-/// This is an exact generalization of [`best_move`]: at `depth == 1` the
-/// value of an afterstate is just `net.value(afterstate)`, so both
-/// functions compute the identical tuple over the identical
-/// `legal_moves()` order with the identical `max_by`. `prob` is the
-/// probability of the search ever reaching `board` at all, threaded down
-/// for [`PROB_CUTOFF`] — the player's choice is deterministic, so it
-/// passes through unchanged here, and is only divided up among the
-/// possible tile spawns in [`expectimax_comp_move`].
+/// `prob` is the probability of the search ever reaching `board` at all,
+/// threaded down for [`PROB_CUTOFF`] — the player's choice is
+/// deterministic, so it passes through unchanged here, and is only divided
+/// up among the possible tile spawns in [`expectimax_comp_move`].
 ///
 /// This is the "max" half of the expectimax tree; the game's reply is
 /// [`expectimax_comp_move`], and the two recurse into each other until
-/// `depth` runs out.
-fn expectimax_player_move(
-    net: &NTuples,
-    board: Board,
-    depth: usize,
-    prob: f32,
-) -> Option<(i32, Board, i32, f32)> {
+/// `depth` runs out. [`expectimax_move`] runs the same maximization at the
+/// root, where the move itself is wanted and not just what it is worth.
+fn expectimax_player_move(net: &NTuples, board: Board, depth: usize, prob: f32) -> f32 {
     board
         .legal_moves()
-        .map(|(dir, after, reward)| {
-            (
-                dir,
-                after,
-                reward,
-                expectimax_comp_move(net, after, depth - 1, prob),
-            )
-        })
-        .max_by(|a, b| (a.2 as f32 + a.3).partial_cmp(&(b.2 as f32 + b.3)).unwrap())
+        .map(|(_, after, reward)| reward as f32 + expectimax_comp_move(net, after, depth - 1, prob))
+        .max_by(|a, b| a.partial_cmp(b).unwrap())
+        .unwrap_or(0.0)
 }
 
 /// The expected value of the afterstate `board` (the random tile hasn't
@@ -374,31 +358,47 @@ fn expectimax_comp_move(net: &NTuples, board: Board, depth: usize, prob: f32) ->
     debug_assert!(empties > 0);
     let n = empties as f32;
 
-    // What a position is worth to the player: the reward of their best
-    // move plus what the afterstate it leads to is worth, which is how
-    // `expectimax_player_move` splits its return value (as `best_move` does).
-    fn position_value(best: Option<(i32, Board, i32, f32)>) -> f32 {
-        best.map_or(0.0, |(_, _, reward, value)| reward as f32 + value)
-    }
-
     let mut sum = 0.0;
     for tile in 0..16 {
         if board.get_tile(tile) == 0 {
             let two = expectimax_player_move(net, board.set_tile(tile, 1), depth, prob * 0.9 / n);
             let four = expectimax_player_move(net, board.set_tile(tile, 2), depth, prob * 0.1 / n);
-            sum += 0.9 * position_value(two) + 0.1 * position_value(four);
+            sum += 0.9 * two + 0.1 * four;
         }
     }
     sum / n
 }
 
-/// Picks a move by expectimax search at the configured [`SEARCH_DEPTH`],
-/// from a position certain to be reached (`prob = 1.0`). Used by `watch`
-/// and `stats`; training stays on the greedy [`best_move`], whose
-/// `net.value(afterstate)` is what its TD(lambda) update bootstraps from
-/// (see [`run_episode`]).
-fn expectimax_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32, f32)> {
-    expectimax_player_move(net, board, SEARCH_DEPTH, 1.0)
+/// Picks the legal move from `board` that maximizes `reward +
+/// value(afterstate)`, searching `depth` player moves ahead, from a
+/// position certain to be reached (`prob = 1.0`). Returns `(direction,
+/// afterstate, reward, value(afterstate))`, or `None` if the board has no
+/// legal moves (game over) — the same tuple as [`best_move`], with the
+/// last field meaning the same thing (the afterstate's value on its own,
+/// *not* combined with `reward`), so the two are drop-in interchangeable.
+///
+/// This is an exact generalization of [`best_move`]: at `depth == 1` the
+/// value of an afterstate is just `net.value(afterstate)`, so both
+/// functions compute the identical tuple over the identical
+/// `legal_moves()` order with the identical `max_by`.
+///
+/// The same maximization [`expectimax_player_move`] does one level down,
+/// but reporting the chosen move and not only what it is worth. Used by
+/// `watch` and `stats` at [`SEARCH_DEPTH`]; training stays on the greedy
+/// [`best_move`], whose `net.value(afterstate)` is what its TD(lambda)
+/// update bootstraps from (see [`run_episode`]).
+fn expectimax_move(net: &NTuples, board: Board, depth: usize) -> Option<(i32, Board, i32, f32)> {
+    board
+        .legal_moves()
+        .map(|(dir, after, reward)| {
+            (
+                dir,
+                after,
+                reward,
+                expectimax_comp_move(net, after, depth - 1, 1.0),
+            )
+        })
+        .max_by(|a, b| (a.2 as f32 + a.3).partial_cmp(&(b.2 as f32 + b.3)).unwrap())
 }
 
 /// Plays one self-play game starting from `start`, using `best_move`,
@@ -688,7 +688,7 @@ fn watch(weights_path: &str) {
     let mut board = Board::random_start();
     board.print(false);
 
-    while let Some((_, afterstate, _, _)) = expectimax_move(&net, board) {
+    while let Some((_, afterstate, _, _)) = expectimax_move(&net, board, SEARCH_DEPTH) {
         std::thread::sleep(Duration::from_millis(25));
         board = afterstate.comp_move();
         board.normalize().print(true);
@@ -704,7 +704,7 @@ fn watch(weights_path: &str) {
 /// (`final.game_score()`) and highest tile reached (`final.max_val()`).
 fn play_episode(net: &NTuples) -> Board {
     let mut board = Board::random_start();
-    while let Some((_, afterstate, _, _)) = expectimax_move(net, board) {
+    while let Some((_, afterstate, _, _)) = expectimax_move(net, board, SEARCH_DEPTH) {
         board = afterstate.comp_move();
     }
     board
@@ -994,10 +994,10 @@ mod tests {
     }
 
     /// Checks that a depth-1 expectimax search is exactly the greedy
-    /// policy training uses: `expectimax_player_move` at depth 1
-    /// evaluates `reward + V(afterstate)` over the same `legal_moves()`
-    /// order with the same `max_by` as `best_move`, so both must return
-    /// the same tuple.
+    /// policy training uses: `expectimax_move` at depth 1 evaluates
+    /// `reward + V(afterstate)` over the same `legal_moves()` order with
+    /// the same `max_by` as `best_move`, so both must return the same
+    /// tuple.
     #[test]
     fn expectimax_depth_1_matches_greedy() {
         let net = trained_net();
@@ -1013,10 +1013,7 @@ mod tests {
         for board in boards {
             // Every field, including the afterstate's value — the two
             // return the same tuple, not merely the same chosen move.
-            assert_eq!(
-                best_move(&net, board),
-                expectimax_player_move(&net, board, 1, 1.0)
-            );
+            assert_eq!(best_move(&net, board), expectimax_move(&net, board, 1));
         }
     }
 
@@ -1039,8 +1036,9 @@ mod tests {
         assert_eq!(afterstate.empty(), 1);
 
         // The "2" branch: one merge worth 4, and a zero network on top.
-        let (_, _, reward, value) =
-            expectimax_player_move(&net, afterstate.set_tile(0, 1), 1, 1.0).unwrap();
+        // Read through `expectimax_move`, which runs the same search but
+        // still reports the reward and the afterstate's value separately.
+        let (_, _, reward, value) = expectimax_move(&net, afterstate.set_tile(0, 1), 1).unwrap();
         assert_eq!((reward, value), (4, 0.0));
         // The "4" branch: no move at all, so worth 0.
         assert!(afterstate.set_tile(0, 2).game_over());
@@ -1070,7 +1068,7 @@ mod tests {
         // `board.rs`'s `legal_moves_and_game_over` test uses).
         let stuck = Board(0x1234_5678_9abc_defa);
         assert!(stuck.game_over());
-        assert!(expectimax_player_move(&net, stuck, SEARCH_DEPTH, 1.0).is_none());
-        assert!(expectimax_move(&net, stuck).is_none());
+        assert_eq!(expectimax_player_move(&net, stuck, SEARCH_DEPTH, 1.0), 0.0);
+        assert!(expectimax_move(&net, stuck, SEARCH_DEPTH).is_none());
     }
 }
