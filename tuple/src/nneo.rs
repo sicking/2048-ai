@@ -11,80 +11,97 @@ use auto2048::atomic_f32::AtomicF32;
 use auto2048::board::Board;
 use std::collections::HashMap;
 
-/// Expectimax over the computer's move: averages the value of every tile
-/// the computer could spawn (90% a "2", 10% a "4") across every empty
-/// position. Returns the expected board value and the probability that the
-/// game ends within the searched horizon.
+/// Chance-node branches whose cumulative probability of ever being reached
+/// fall below this are not searched — the static heuristic is used for them
+/// instead (see [`expectimax_comp_move`]). The same idea as `train.rs`'s
+/// `PROB_CUTOFF`, but set far lower, because this search goes far deeper:
+/// `train.rs` searches 3 ply, where 0.01 prunes only "4"-spawn subtrees of
+/// early-game boards, while a dangerous board here is searched to 15, where
+/// a cutoff that coarse would prune nearly everything below the first few
+/// plies.
+const PROB_CUTOFF: f32 = 0.0001;
+
+/// The expected value of the afterstate `board` (the random tile hasn't
+/// spawned yet) over every possible spawn: each empty cell equally likely,
+/// holding a "2" with probability 0.9 and a "4" with 0.1 (matching
+/// [`Board::comp_move`]), with each resulting position valued by the
+/// player's best reply ([`expectimax_player_move`]).
 ///
-/// `prob` is the probability of actually reaching this node, used to cut
-/// off branches too unlikely to matter. `hash` memoizes results per board,
-/// keyed with the depth they were searched to.
-fn ai_comp_move(
+/// Returns the expected value and the probability the game ends within the
+/// searched horizon. Stops and falls back to the static heuristic (which
+/// reports no chance of death, having looked no further) once `depth` runs
+/// out or `prob` drops below [`PROB_CUTOFF`]. `hash` memoizes results per
+/// board, keyed with the depth they were searched to.
+///
+/// This is the "chance"/expectation half of the expectimax tree — the
+/// game's move, hence the name, mirroring [`Board::comp_move`], which is
+/// what actually plays it during a real game.
+fn expectimax_comp_move(
     board: Board,
-    depth: i32,
-    hash: &mut HashMap<Board, (i32, f32, f32)>,
+    depth: usize,
+    hash: &mut HashMap<Board, (usize, f32, f32)>,
     prob: f32,
 ) -> (f32, f32) {
-    if depth <= 0 || prob < 0.0001 {
-        return (heuristic_score(board), 0f32);
+    if depth == 0 || prob < PROB_CUTOFF {
+        return (heuristic_score(board), 0.0);
     }
 
-    if let Some(entry) = hash.get(&board) {
-        let (hash_depth, score, end_prob) = *entry;
-        if hash_depth >= depth {
-            return (score, end_prob);
-        }
+    if let Some(&(hash_depth, score, end_prob)) = hash.get(&board)
+        && hash_depth >= depth
+    {
+        return (score, end_prob);
     }
 
-    let empty = board.empty();
-    debug_assert!(empty != 0);
+    // A legal move always leaves at least one cell free, so a real
+    // afterstate always has somewhere to spawn (the same invariant
+    // `Board::comp_move` debug-asserts).
+    let empties = board.empty();
+    debug_assert!(empties > 0);
+    let n = empties as f32;
 
-    let prob1 = prob / (empty as f32) * 0.9;
-    let prob2 = prob / (empty as f32) * 0.1;
+    // What a position with no legal moves left is worth: nothing, and the
+    // game is over for certain.
+    const DEAD: (f32, f32) = (0.0, 1.0);
 
-    let mut score = 0f32;
-    let mut end_prob = 0f32;
+    let mut sum = 0.0;
+    let mut end_prob = 0.0;
     for tile in 0..16 {
         if board.get_tile(tile) == 0 {
-            let (move_score_1, move_end_prob_1) =
-                ai_player_move(board.set_tile(tile, 1), depth, hash, prob1);
-            let (move_score_2, move_end_prob_2) =
-                ai_player_move(board.set_tile(tile, 2), depth, hash, prob2);
-            score += move_score_1 * 0.9 + move_score_2 * 0.1;
-            end_prob += move_end_prob_1 * 0.9 + move_end_prob_2 * 0.1;
+            let two = expectimax_player_move(board.set_tile(tile, 1), depth, hash, prob * 0.9 / n)
+                .unwrap_or(DEAD);
+            let four = expectimax_player_move(board.set_tile(tile, 2), depth, hash, prob * 0.1 / n)
+                .unwrap_or(DEAD);
+            sum += 0.9 * two.0 + 0.1 * four.0;
+            end_prob += 0.9 * two.1 + 0.1 * four.1;
         }
     }
 
-    score /= empty as f32;
-    end_prob /= empty as f32;
-
-    hash.insert(board, (depth, score, end_prob));
-
-    (score, end_prob)
+    let value = (sum / n, end_prob / n);
+    hash.insert(board, (depth, value.0, value.1));
+    value
 }
 
-/// Expectimax over the player's move: takes the best of the legal slides.
-/// Returns that move's value and the probability the game ends within the
-/// searched horizon — a board with no legal move left scores 0 and reports
-/// a death probability of 1.
-fn ai_player_move(
+/// Expectimax over the player's move: the best of the legal slides, each
+/// valued by the computer's reply. Returns that move's value and the
+/// probability the game ends within the searched horizon, or `None` if
+/// `board` has no legal moves (game over).
+///
+/// This is the "max" half of the expectimax tree; the game's reply is
+/// [`expectimax_comp_move`], and the two recurse into each other until
+/// `depth` runs out. `prob` is the probability of the search ever reaching
+/// `board` at all, threaded down for [`PROB_CUTOFF`] — the player's choice
+/// is deterministic, so it passes through unchanged here, and is only
+/// divided up among the possible tile spawns in [`expectimax_comp_move`].
+fn expectimax_player_move(
     board: Board,
-    depth: i32,
-    hash: &mut HashMap<Board, (i32, f32, f32)>,
+    depth: usize,
+    hash: &mut HashMap<Board, (usize, f32, f32)>,
     prob: f32,
-) -> (f32, f32) {
-    let mut score = 0f32;
-    let mut end_prob = 1f32;
-
-    for (_, new_board, _) in board.legal_moves() {
-        let (move_score, move_end_prob) = ai_comp_move(new_board, depth - 1, hash, prob);
-        if move_score > score {
-            score = move_score;
-            end_prob = move_end_prob;
-        }
-    }
-
-    (score, end_prob)
+) -> Option<(f32, f32)> {
+    board
+        .legal_moves()
+        .map(|(_, after, _)| expectimax_comp_move(after, depth - 1, hash, prob))
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
 }
 
 const SCORE_LOST_PENALTY: f32 = 200000.0f32;
@@ -202,9 +219,9 @@ fn ai_play(print: bool) -> i32 {
         // the last pass came back with calls for a deeper one.
         while {
             depth = match risk {
-                DeathRisk::Zero => std::cmp::max(3, board.distinct() as i32 - 4),
-                DeathRisk::Low => std::cmp::max(3, board.distinct() as i32 - 2),
-                DeathRisk::High => std::cmp::max(3, board.distinct() as i32),
+                DeathRisk::Zero => board.distinct().saturating_sub(4).max(3) as usize,
+                DeathRisk::Low => board.distinct().saturating_sub(2).max(3) as usize,
+                DeathRisk::High => board.distinct().max(3) as usize,
                 DeathRisk::VeryHigh => 15,
             };
             depth > searched_depth
@@ -214,7 +231,7 @@ fn ai_play(print: bool) -> i32 {
             let mut best_end_prob = 0f32;
 
             for (_, new_board, _) in board.legal_moves() {
-                let (exp, end_prob) = ai_comp_move(new_board, depth, &mut hash, 1f32);
+                let (exp, end_prob) = expectimax_comp_move(new_board, depth, &mut hash, 1.0);
                 if exp > bestexp {
                     bestexp = exp;
                     best_board = Some(new_board);
