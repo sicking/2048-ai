@@ -297,3 +297,181 @@ fn main() {
     ai_play(true);
     println!();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fills in [`SCORE_TABLE`] once for the whole test binary. Tests run in
+    /// parallel and every one of them needs the table, so guard it the way
+    /// `board.rs` guards its RNG seed rather than re-running it per test.
+    fn init() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(init_score_table);
+    }
+
+    /// A full board with no two adjacent tiles equal — the same stuck board
+    /// `board.rs`'s `legal_moves_and_game_over` test uses.
+    const STUCK: Board = Board(0x1234_5678_9abc_defa);
+
+    /// Asserts two heuristic scores agree. They come out of sums of the same
+    /// eight row scores in different orders, so they can differ in the last
+    /// couple of ulps; a genuine mismatch is hundreds of points wide.
+    fn assert_close(a: f32, b: f32) {
+        assert!(
+            (a - b).abs() <= 1e-5 * a.abs().max(1.0),
+            "expected {a} and {b} to agree"
+        );
+    }
+
+    /// Pins [`init_score_table`] and [`heuristic_score`] to exact arithmetic
+    /// on the one board whose score can be worked out by hand: empty. Every
+    /// row is 4 zeros, so it has no tile sum, no merges and no monotonicity
+    /// either way, leaving `SCORE_LOST_PENALTY + 4 * SCORE_EMPTY_WEIGHT` per
+    /// row — counted over 4 rows plus 4 columns.
+    ///
+    /// The values are integers well under 2^24, so `f32` holds them and
+    /// their sum exactly and this can assert equality outright.
+    #[test]
+    fn empty_board_scores_the_weights_directly() {
+        init();
+        let row = SCORE_LOST_PENALTY + 4.0 * SCORE_EMPTY_WEIGHT;
+        assert_eq!(heuristic_score(Board(0)), 8.0 * row);
+    }
+
+    /// Checks the claim in [`heuristic_score`]'s doc that scoring the rows
+    /// plus the transpose's rows makes the evaluation blind to orientation:
+    /// every flip and transpose of a board must score the same.
+    ///
+    /// It holds because a row's score is itself unchanged by reversing it —
+    /// tile sum and empty count don't depend on order, merge runs keep their
+    /// lengths, and the monotonicity term takes the min of the two
+    /// directions, which reversal merely swaps.
+    #[test]
+    fn heuristic_score_ignores_orientation() {
+        init();
+        for board in [
+            Board(0x0001_0020_0300_1000),
+            Board(0x1234_5678_9abc_def0),
+            Board(0x0000_0000_0000_1111),
+            Board(0x530c_50ac_53a0_03ac),
+        ] {
+            let expected = heuristic_score(board);
+            assert_close(heuristic_score(board.transpose()), expected);
+            assert_close(heuristic_score(board.flip_horiz()), expected);
+            assert_close(heuristic_score(board.flip_vert()), expected);
+            assert_close(heuristic_score(board.flip_horiz().flip_vert()), expected);
+            assert_close(heuristic_score(board.transpose().flip_horiz()), expected);
+        }
+    }
+
+    /// Checks both of [`expectimax_comp_move`]'s stopping conditions hand
+    /// back the static heuristic, reporting no chance of death because they
+    /// looked no further: `depth` running out, and `prob` falling below
+    /// [`PROB_CUTOFF`] with depth to spare.
+    #[test]
+    fn search_cutoffs_fall_back_to_the_heuristic() {
+        init();
+        let board = Board(0x0001_0020_0300_1000);
+        let expected = (heuristic_score(board), 0.0);
+
+        let mut hash = HashMap::new();
+        assert_eq!(expectimax_comp_move(board, 0, &mut hash, 1.0), expected);
+        assert_eq!(expectimax_comp_move(board, 9, &mut hash, 0.0), expected);
+    }
+
+    /// Checks the game-over cases of the two maximizing halves: with no
+    /// legal move to pick, [`expectimax_player_move`] falls back to its
+    /// `DEAD` default — worth nothing, dying for certain — and
+    /// [`expectimax_move`] reports `None` instead of panicking on an empty
+    /// `max_by`, which is what ends `ai_play`'s loop.
+    #[test]
+    fn game_over_ends_both_maximizations() {
+        init();
+        assert!(STUCK.game_over());
+
+        let mut hash = HashMap::new();
+        assert_eq!(expectimax_player_move(STUCK, 4, &mut hash, 1.0), (0.0, 1.0));
+        assert_eq!(expectimax_move(STUCK, 4, &mut hash), None);
+    }
+
+    /// Checks that certain death is propagated back up through a chance
+    /// node, since that probability is the whole input to `ai_play`'s
+    /// [`DeathRisk`] state machine.
+    ///
+    /// The board is [`STUCK`] with its bottom-right tile cleared, so it has
+    /// exactly one empty cell, and neither tile that can spawn there matches
+    /// its neighbours — every spawn leaves a full board with no merge
+    /// anywhere. So both branches of the chance node are terminal, and the
+    /// node must come back worth nothing with a death probability of 1.
+    #[test]
+    fn certain_death_propagates_through_a_chance_node() {
+        init();
+        let afterstate = Board(STUCK.0 & !0xf);
+        assert_eq!(afterstate.empty(), 1);
+        assert!(afterstate.set_tile(0, 1).game_over());
+        assert!(afterstate.set_tile(0, 2).game_over());
+
+        let mut hash = HashMap::new();
+        assert_eq!(
+            expectimax_comp_move(afterstate, 4, &mut hash, 1.0),
+            (0.0, 1.0)
+        );
+    }
+
+    /// Checks that a depth-1 search is exactly the greedy heuristic policy:
+    /// at depth 1 every afterstate is valued by [`expectimax_comp_move`] at
+    /// depth 0, which is [`heuristic_score`] itself, so [`expectimax_move`]
+    /// must pick whatever move the heuristic alone ranks highest — and
+    /// report no chance of death, having looked no further.
+    ///
+    /// This is nneo's version of `train.rs`'s `expectimax_depth_1_matches_
+    /// greedy`, which pins its depth-1 search to `best_move` the same way.
+    #[test]
+    fn depth_1_is_greedy_on_the_heuristic() {
+        init();
+        for board in [
+            Board(0x0001_0020_0300_1000),
+            Board(0x1234_5678_9abc_def0),
+            Board(0x530c_50ac_53a0_03ac),
+        ] {
+            // The same iteration order and `max_by` the search uses, so ties
+            // break identically.
+            let greedy = board
+                .legal_moves()
+                .map(|(_, after, _)| (after, heuristic_score(after)))
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                .map(|(after, _)| after);
+
+            let mut hash = HashMap::new();
+            assert_eq!(
+                expectimax_move(board, 1, &mut hash),
+                greedy.map(|after| (after, 0.0)),
+                "board {board:?}"
+            );
+        }
+    }
+
+    /// Checks the memo's depth guard: an entry may serve a search that asked
+    /// for its depth or less, but a deeper search has to redo the work
+    /// rather than accept the shallower answer.
+    ///
+    /// Seeds the table with a value the search could never produce (real
+    /// scores run into the millions, via `SCORE_LOST_PENALTY`), so a hit is
+    /// unmistakable.
+    #[test]
+    fn memo_serves_only_searches_no_deeper_than_the_entry() {
+        init();
+        let board = Board(0x1234_5678_9abc_0000);
+        let planted = (42.0, 0.25);
+
+        let mut hash = HashMap::new();
+        hash.insert(board, (2, planted.0, planted.1));
+
+        // Asked for depth 2, entry holds depth 2: served from the memo.
+        assert_eq!(expectimax_comp_move(board, 2, &mut hash, 1.0), planted);
+        // Asked for depth 3: recomputed, and the entry replaced.
+        assert_ne!(expectimax_comp_move(board, 3, &mut hash, 1.0), planted);
+        assert_ne!(hash[&board], (2, planted.0, planted.1));
+    }
+}
