@@ -308,6 +308,38 @@ fn best_move(net: &NTuples, board: Board) -> Option<(i32, Board, i32, f32)> {
         .max_by(|a, b| (a.2 as f32 + a.3).partial_cmp(&(b.2 as f32 + b.3)).unwrap())
 }
 
+/// Picks the legal move from `board` that maximizes `reward +
+/// value(afterstate)`, searching `depth` player moves ahead, from a
+/// position certain to be reached (`prob = 1.0`). Returns `(direction,
+/// afterstate, reward, value(afterstate))`, or `None` if the board has no
+/// legal moves (game over) — the same tuple as [`best_move`], with the
+/// last field meaning the same thing (the afterstate's value on its own,
+/// *not* combined with `reward`), so the two are drop-in interchangeable.
+///
+/// This is an exact generalization of [`best_move`]: at `depth == 1` the
+/// value of an afterstate is just `net.value(afterstate)`, so both
+/// functions compute the identical tuple over the identical
+/// `legal_moves()` order with the identical `max_by`.
+///
+/// The same maximization [`expectimax_player_move`] does one level down,
+/// but reporting the chosen move and not only what it is worth. Used by
+/// `watch` and `stats` at [`SEARCH_DEPTH`]; training stays on the greedy
+/// [`best_move`], whose `net.value(afterstate)` is what its TD(lambda)
+/// update bootstraps from (see [`run_episode`]).
+fn expectimax_move(net: &NTuples, board: Board, depth: usize) -> Option<(i32, Board, i32, f32)> {
+    board
+        .legal_moves()
+        .map(|(dir, after, reward)| {
+            (
+                dir,
+                after,
+                reward,
+                expectimax_comp_move(net, after, depth - 1, 1.0),
+            )
+        })
+        .max_by(|a, b| (a.2 as f32 + a.3).partial_cmp(&(b.2 as f32 + b.3)).unwrap())
+}
+
 /// What the position `board` is worth to the player: the `reward +
 /// value(afterstate)` of their best legal move, where the afterstate's
 /// value comes from searching `depth` player moves ahead rather than from
@@ -361,44 +393,12 @@ fn expectimax_comp_move(net: &NTuples, board: Board, depth: usize, prob: f32) ->
     let mut sum = 0.0;
     for tile in 0..16 {
         if board.get_tile(tile) == 0 {
-            let two = expectimax_player_move(net, board.set_tile(tile, 1), depth, prob * 0.9 / n);
-            let four = expectimax_player_move(net, board.set_tile(tile, 2), depth, prob * 0.1 / n);
+            let two = expectimax_player_move(net, board.set_tile(tile, 1), depth, prob / n * 0.9);
+            let four = expectimax_player_move(net, board.set_tile(tile, 2), depth, prob / n * 0.1);
             sum += 0.9 * two + 0.1 * four;
         }
     }
     sum / n
-}
-
-/// Picks the legal move from `board` that maximizes `reward +
-/// value(afterstate)`, searching `depth` player moves ahead, from a
-/// position certain to be reached (`prob = 1.0`). Returns `(direction,
-/// afterstate, reward, value(afterstate))`, or `None` if the board has no
-/// legal moves (game over) — the same tuple as [`best_move`], with the
-/// last field meaning the same thing (the afterstate's value on its own,
-/// *not* combined with `reward`), so the two are drop-in interchangeable.
-///
-/// This is an exact generalization of [`best_move`]: at `depth == 1` the
-/// value of an afterstate is just `net.value(afterstate)`, so both
-/// functions compute the identical tuple over the identical
-/// `legal_moves()` order with the identical `max_by`.
-///
-/// The same maximization [`expectimax_player_move`] does one level down,
-/// but reporting the chosen move and not only what it is worth. Used by
-/// `watch` and `stats` at [`SEARCH_DEPTH`]; training stays on the greedy
-/// [`best_move`], whose `net.value(afterstate)` is what its TD(lambda)
-/// update bootstraps from (see [`run_episode`]).
-fn expectimax_move(net: &NTuples, board: Board, depth: usize) -> Option<(i32, Board, i32, f32)> {
-    board
-        .legal_moves()
-        .map(|(dir, after, reward)| {
-            (
-                dir,
-                after,
-                reward,
-                expectimax_comp_move(net, after, depth - 1, 1.0),
-            )
-        })
-        .max_by(|a, b| (a.2 as f32 + a.3).partial_cmp(&(b.2 as f32 + b.3)).unwrap())
 }
 
 /// Plays one self-play game starting from `start`, using `best_move`,

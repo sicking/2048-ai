@@ -21,6 +21,61 @@ use std::collections::HashMap;
 /// plies.
 const PROB_CUTOFF: f32 = 0.0001;
 
+/// Picks the legal slide from `board` leading to the best afterstate,
+/// searching `depth` plies ahead from a position certain to be reached
+/// (`prob = 1.0`). Returns that afterstate, its value, and the probability
+/// the game ends within the searched horizon — or `None` if `board` has no
+/// legal moves (game over).
+///
+/// The same maximization [`expectimax_player_move`] does one level down,
+/// but reporting the chosen move and not only what it is worth, so
+/// [`ai_play`] can play it and can tell game over from a position that
+/// merely scores 0.
+fn expectimax_move(
+    board: Board,
+    depth: usize,
+    hash: &mut HashMap<Board, (usize, f32, f32)>,
+) -> Option<(Board, f32)> {
+    board
+        .legal_moves()
+        .map(|(_, after, _)| {
+            let (score, end_prob) = expectimax_comp_move(after, depth - 1, hash, 1.0);
+            (after, score, end_prob)
+        })
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        .map(|(after, _, end_prob)| (after, end_prob))
+}
+
+/// Expectimax over the player's move: the best of the legal slides, each
+/// valued by the computer's reply. Returns that move's value and the
+/// probability the game ends within the searched horizon — a board with no
+/// legal moves left (game over) is worth nothing, and dies for certain.
+///
+/// This is the "max" half of the expectimax tree; the game's reply is
+/// [`expectimax_comp_move`], and the two recurse into each other until
+/// `depth` runs out. `prob` is the probability of the search ever reaching
+/// `board` at all, threaded down for [`PROB_CUTOFF`] — the player's choice
+/// is deterministic, so it passes through unchanged here, and is only
+/// divided up among the possible tile spawns in [`expectimax_comp_move`].
+/// [`expectimax_move`] runs the same maximization at the root, where the
+/// move itself is wanted and not just what it is worth.
+fn expectimax_player_move(
+    board: Board,
+    depth: usize,
+    hash: &mut HashMap<Board, (usize, f32, f32)>,
+    prob: f32,
+) -> (f32, f32) {
+    // What a board with no legal moves left is worth: nothing, and the
+    // game is over for certain.
+    const DEAD: (f32, f32) = (0.0, 1.0);
+
+    board
+        .legal_moves()
+        .map(|(_, after, _)| expectimax_comp_move(after, depth - 1, hash, prob))
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+        .unwrap_or(DEAD)
+}
+
 /// The expected value of the afterstate `board` (the random tile hasn't
 /// spawned yet) over every possible spawn: each empty cell equally likely,
 /// holding a "2" with probability 0.9 and a "4" with 0.1 (matching
@@ -63,8 +118,8 @@ fn expectimax_comp_move(
     let mut end_prob = 0.0;
     for tile in 0..16 {
         if board.get_tile(tile) == 0 {
-            let two = expectimax_player_move(board.set_tile(tile, 1), depth, hash, prob * 0.9 / n);
-            let four = expectimax_player_move(board.set_tile(tile, 2), depth, hash, prob * 0.1 / n);
+            let two = expectimax_player_move(board.set_tile(tile, 1), depth, hash, prob / n * 0.9);
+            let four = expectimax_player_move(board.set_tile(tile, 2), depth, hash, prob / n * 0.1);
             sum += 0.9 * two.0 + 0.1 * four.0;
             end_prob += 0.9 * two.1 + 0.1 * four.1;
         }
@@ -73,60 +128,6 @@ fn expectimax_comp_move(
     let value = (sum / n, end_prob / n);
     hash.insert(board, (depth, value.0, value.1));
     value
-}
-
-/// Expectimax over the player's move: the best of the legal slides, each
-/// valued by the computer's reply. Returns that move's value and the
-/// probability the game ends within the searched horizon — a board with no
-/// legal moves left (game over) is worth nothing, and dies for certain.
-///
-/// This is the "max" half of the expectimax tree; the game's reply is
-/// [`expectimax_comp_move`], and the two recurse into each other until
-/// `depth` runs out. `prob` is the probability of the search ever reaching
-/// `board` at all, threaded down for [`PROB_CUTOFF`] — the player's choice
-/// is deterministic, so it passes through unchanged here, and is only
-/// divided up among the possible tile spawns in [`expectimax_comp_move`].
-/// [`expectimax_move`] runs the same maximization at the root, where the
-/// move itself is wanted and not just what it is worth.
-fn expectimax_player_move(
-    board: Board,
-    depth: usize,
-    hash: &mut HashMap<Board, (usize, f32, f32)>,
-    prob: f32,
-) -> (f32, f32) {
-    // What a board with no legal moves left is worth: nothing, and the
-    // game is over for certain.
-    const DEAD: (f32, f32) = (0.0, 1.0);
-
-    board
-        .legal_moves()
-        .map(|(_, after, _)| expectimax_comp_move(after, depth - 1, hash, prob))
-        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
-        .unwrap_or(DEAD)
-}
-
-/// Picks the legal slide from `board` leading to the best afterstate,
-/// searching `depth` plies ahead from a position certain to be reached
-/// (`prob = 1.0`). Returns that afterstate, its value, and the probability
-/// the game ends within the searched horizon — or `None` if `board` has no
-/// legal moves (game over).
-///
-/// The same maximization [`expectimax_player_move`] does one level down,
-/// but reporting the chosen move and not only what it is worth, so
-/// [`ai_play`] can play it and can tell game over from a position that
-/// merely scores 0.
-fn expectimax_move(
-    board: Board,
-    depth: usize,
-    hash: &mut HashMap<Board, (usize, f32, f32)>,
-) -> Option<(Board, f32, f32)> {
-    board
-        .legal_moves()
-        .map(|(_, after, _)| {
-            let (score, end_prob) = expectimax_comp_move(after, depth - 1, hash, 1.0);
-            (after, score, end_prob)
-        })
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
 }
 
 const SCORE_LOST_PENALTY: f32 = 200000.0f32;
@@ -252,10 +253,10 @@ fn ai_play(print: bool) -> i32 {
             depth > searched_depth
         } {
             let best = expectimax_move(board, depth, &mut hash);
-            best_board = best.map(|(after, _, _)| after);
+            best_board = best.map(|(after, _)| after);
             // A board with no move left reports no death probability; the
             // game ends below before `risk` is read again.
-            let best_end_prob = best.map_or(0.0, |(_, _, end_prob)| end_prob);
+            let best_end_prob = best.map_or(0.0, |(_, end_prob)| end_prob);
 
             searched_depth = depth;
 
