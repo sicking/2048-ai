@@ -16,16 +16,17 @@ use std::collections::HashMap;
 /// instead (see [`expectimax_comp_move`]). The same idea as `train.rs`'s
 /// `PROB_CUTOFF`, but set far lower, because this search goes far deeper:
 /// `train.rs` searches 3 ply, where 0.01 prunes only "4"-spawn subtrees of
-/// early-game boards, while a dangerous board here is searched to 15, where
+/// early-game boards, while a dangerous board here is searched to 16, where
 /// a cutoff that coarse would prune nearly everything below the first few
 /// plies.
 const PROB_CUTOFF: f32 = 0.0001;
 
 /// Picks the legal slide from `board` leading to the best afterstate,
 /// searching `depth` plies ahead from a position certain to be reached
-/// (`prob = 1.0`). Returns that afterstate, its value, and the probability
-/// the game ends within the searched horizon — or `None` if `board` has no
-/// legal moves (game over).
+/// (`prob = 1.0`). Returns that afterstate and the probability the game
+/// ends within the searched horizon — or `None` if `board` has no legal
+/// moves (game over). The value the choice was made on is dropped, having
+/// no use beyond the comparison.
 ///
 /// The same maximization [`expectimax_player_move`] does one level down,
 /// but reporting the chosen move and not only what it is worth, so
@@ -221,7 +222,7 @@ enum DeathRisk {
 
 /// Plays one full game, printing the board after every move if `print` is
 /// set. Returns the final score.
-fn ai_play(print: bool) -> i32 {
+fn ai_play(print: bool) {
     let mut board = Board::random_start();
 
     let mut hash = HashMap::new();
@@ -229,7 +230,7 @@ fn ai_play(print: bool) -> i32 {
     let mut risk = DeathRisk::Zero;
     let mut first_print = true;
 
-    loop {
+    'episode_loop: loop {
         if print {
             board.print(!first_print);
             first_print = false;
@@ -237,7 +238,9 @@ fn ai_play(print: bool) -> i32 {
 
         hash.clear();
 
-        let mut best_board = None;
+        // This value should never be used. But the compiler doesn't
+        // realize we always run the while statement at least once
+        let mut best_board = Board(0);
         let mut searched_depth = 0;
         let mut depth;
 
@@ -252,11 +255,12 @@ fn ai_play(print: bool) -> i32 {
             };
             depth > searched_depth
         } {
-            let best = expectimax_move(board, depth, &mut hash);
-            best_board = best.map(|(after, _)| after);
-            // A board with no move left reports no death probability; the
-            // game ends below before `risk` is read again.
-            let best_end_prob = best.map_or(0.0, |(_, end_prob)| end_prob);
+            let best_move = expectimax_move(board, depth, &mut hash);
+            let Some(best) = best_move else {
+                break 'episode_loop;
+            };
+            best_board = best.0;
+            let best_end_prob = best.1;
 
             searched_depth = depth;
 
@@ -278,18 +282,13 @@ fn ai_play(print: bool) -> i32 {
             }
         }
 
-        let Some(new_board) = best_board else {
-            break;
-        };
-
-        board = new_board.comp_move();
+        debug_assert!(best_board != Board(0));
+        board = best_board.comp_move();
     }
 
     if !print {
         println!("Score: {}", board.game_score());
     }
-
-    board.game_score()
 }
 
 fn main() {
